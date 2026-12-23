@@ -94,6 +94,9 @@ export function SkeletonPanel({
 
   const compulsoryBundles = skeletonBundles.filter((b) => b.nature === 'compulsory');
   const limitedBundles = skeletonBundles.filter((b) => b.nature === 'limited');
+  const preEnrolledOtherBundles = skeletonBundles.filter(
+    (b) => b.nature !== 'compulsory' && b.nature !== 'limited',
+  );
 
   const handleCreateGroup = () => {
     if (newGroupCodes.length < 2) return;
@@ -133,7 +136,9 @@ export function SkeletonPanel({
                 className={`text-[10px] font-medium px-1.5 py-0.5 rounded ${
                   bundle.nature === 'compulsory'
                     ? 'bg-blue-100 text-blue-700'
-                    : 'bg-orange-100 text-orange-700'
+                    : bundle.nature === 'limited'
+                      ? 'bg-orange-100 text-orange-700'
+                      : 'bg-emerald-100 text-emerald-700'
                 }`}
               >
                 {COURSE_NATURE_LABELS[bundle.nature]}
@@ -419,6 +424,16 @@ export function SkeletonPanel({
             限选课（{limitedBundles.length} 门）
           </div>
           <div className="space-y-2">{limitedBundles.map(renderBundleCard)}</div>
+        </div>
+      )}
+
+      {/* Pre-enrolled non-compulsory/limited courses fallback */}
+      {preEnrolledOtherBundles.length > 0 && (
+        <div className="space-y-2">
+          <div className="text-xs font-semibold text-slate-800">
+            已选其他课程（{preEnrolledOtherBundles.length} 门）
+          </div>
+          <div className="space-y-2">{preEnrolledOtherBundles.map(renderBundleCard)}</div>
         </div>
       )}
     </div>

@@ -41,6 +41,8 @@ export class XuankeBridgeClient {
     string,
     { resolve: (res: BridgeResponse) => void; reject: (err: Error) => void; timer: number }
   >();
+  // Serialize outgoing RPC calls so concurrent pulls/pings never overwrite the single GM_KEY_REQUEST slot
+  private rpcQueue: Promise<unknown> = Promise.resolve();
   private staleTimer: number | null = null;
   private mounted = false;
 
@@ -167,7 +169,7 @@ export class XuankeBridgeClient {
     this.processIncoming(event.data as Record<string, unknown> | null);
   };
 
-  private call(
+  private executeCall(
     action: BridgeAction,
     payload?: Stage2FilterQuery,
     timeoutMs = 25_000,
@@ -200,6 +202,18 @@ export class XuankeBridgeClient {
       this.pending.set(requestId, { resolve, reject, timer });
       this.emitToUserscript({ type: 'BRIDGE_REQUEST', request: req });
     });
+  }
+
+  private call(
+    action: BridgeAction,
+    payload?: Stage2FilterQuery,
+    timeoutMs = 25_000,
+  ): Promise<BridgeResponse> {
+    const run = this.rpcQueue.then(() => this.executeCall(action, payload, timeoutMs));
+    this.rpcQueue = run.catch(() => {
+      // Keep the queue alive even if a prior request failed or timed out
+    });
+    return run;
   }
 
   async ping(): Promise<BridgeHeartbeat> {

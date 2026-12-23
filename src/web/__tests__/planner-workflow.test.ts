@@ -22,6 +22,7 @@ import {
   savePersistedState,
   toggleSectionInIds,
 } from '@web/store/planner-store';
+import { XuankeBridgeClient } from '@web/bridge/client';
 
 function sec(
   courseCode: string,
@@ -284,6 +285,130 @@ describe('clean-slate planner workflow', () => {
       expect(quotaErr).toContain('存储空间不足');
     } finally {
       clearPersistedState();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('serializes concurrent bridge RPC calls so single GM request slot never collides', async () => {
+    const dispatchedActions: string[] = [];
+    const docListeners = new Map<string, Array<(ev: Event) => void>>();
+
+    class MockCustomEvent {
+      type: string;
+      detail: string;
+      constructor(type: string, init: { detail: string }) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    }
+
+    const fakeDoc = {
+      addEventListener: (type: string, cb: (ev: Event) => void) => {
+        const list = docListeners.get(type) ?? [];
+        list.push(cb);
+        docListeners.set(type, list);
+      },
+      removeEventListener: vi.fn(),
+      dispatchEvent: (ev: MockCustomEvent) => {
+        if (ev.type === 'xuanke-bridge:web->tm') {
+          const parsed = JSON.parse(ev.detail) as {
+            type: string;
+            request?: { requestId: string; action: string };
+          };
+          if (parsed.type === 'BRIDGE_REQUEST' && parsed.request) {
+            const req = parsed.request;
+            dispatchedActions.push(req.action);
+            // Reply asynchronously after 15ms to ensure the second call must wait for the first
+            setTimeout(() => {
+              const reply = {
+                __xuankeChannel: 'seu-xuanke-v1',
+                direction: 'tm->web',
+                type: 'BRIDGE_RESPONSE',
+                response: {
+                  protocol: 'seu-xuanke-v1',
+                  requestId: req.requestId,
+                  action: req.action,
+                  ok: true,
+                  heartbeat:
+                    req.action === 'PING'
+                      ? {
+                          protocol: 'seu-xuanke-v1',
+                          version: '1.0.8',
+                          schoolId: 'seu',
+                          portalUrl: 'https://newxk.urp.seu.edu.cn/',
+                          portalOnline: true,
+                          learnedTabs: ['recommended'],
+                          capturedCount: 10,
+                          updatedAt: Date.now(),
+                        }
+                      : undefined,
+                  probe:
+                    req.action === 'EXPORT_PROBE'
+                      ? {
+                          schoolId: 'seu',
+                          protocol: 'seu-xuanke-v1',
+                          exportedAt: '2026-12-23T00:00:00Z',
+                          note: '',
+                          learnedTabs: [],
+                          entries: [],
+                        }
+                      : undefined,
+                  timestamp: Date.now(),
+                },
+              };
+              for (const cb of docListeners.get('xuanke-bridge:tm->web') ?? []) {
+                cb(new MockCustomEvent('xuanke-bridge:tm->web', { detail: JSON.stringify(reply) }) as unknown as Event);
+              }
+            }, 15);
+          }
+        }
+        return true;
+      },
+    };
+
+    vi.stubGlobal('CustomEvent', MockCustomEvent);
+    vi.stubGlobal('document', fakeDoc);
+    vi.stubGlobal('window', {
+      location: { protocol: 'https:' },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      postMessage: vi.fn(),
+      setTimeout,
+      clearTimeout,
+      setInterval: vi.fn(() => 1),
+      clearInterval: vi.fn(),
+    });
+
+    try {
+      const client = new XuankeBridgeClient();
+      client.mount();
+      // Mark userscript installed via BRIDGE_READY
+      for (const cb of docListeners.get('xuanke-bridge:tm->web') ?? []) {
+        cb(
+          new MockCustomEvent('xuanke-bridge:tm->web', {
+            detail: JSON.stringify({
+              __xuankeChannel: 'seu-xuanke-v1',
+              direction: 'tm->web',
+              type: 'BRIDGE_READY',
+              userscriptVersion: '1.0.8',
+            }),
+          }) as unknown as Event,
+        );
+      }
+
+      const p1 = client.ping();
+      const p2 = client.exportProbe();
+
+      // Immediately after launching both concurrently, ONLY the first request should be dispatched!
+      await Promise.resolve();
+      expect(dispatchedActions).toEqual(['PING']);
+
+      const [hb, probe] = await Promise.all([p1, p2]);
+      expect(dispatchedActions).toEqual(['PING', 'EXPORT_PROBE']);
+      expect(hb.portalOnline).toBe(true);
+      expect(probe.schoolId).toBe('seu');
+      client.unmount();
+    } finally {
       vi.unstubAllGlobals();
     }
   });

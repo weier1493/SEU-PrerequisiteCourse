@@ -1,5 +1,6 @@
 import {
   BRIDGE_PROTOCOL,
+  CATEGORY_TAB_LABELS,
   SCHEMA_VERSION,
   detectAutoExclusiveGroups,
   mergeTeachingSection,
@@ -69,6 +70,43 @@ const ACTIVE_NAV_TEXT_TO_TAB: Array<[RegExp, CourseCategoryTab]> = [
   [/已选课程/, 'enrolled'],
 ];
 
+const BASE_TEMPLATE_KEYS = new Set([
+  'teachingclasstype',
+  'kclx',
+  'tabtype',
+  'coursetype',
+  'pagenumber',
+  'pagenum',
+  'pageindex',
+  'pagesize',
+  'orderby',
+  'sort',
+  'sortorder',
+  'campus',
+  'campuscode',
+  'electivebatchcode',
+  'batchid',
+  'batchcode',
+  'schoolterm',
+  'term',
+]);
+
+/**
+ * Detects whether a captured portal request carries active user search/filter inputs
+ * (e.g., keyword, conflict filter, course nature/category dropdown) beyond base tab pagination keys.
+ */
+export function isTemplateBodyFiltered(bodyObj?: Record<string, unknown>): boolean {
+  if (!bodyObj) return false;
+  for (const [k, v] of Object.entries(bodyObj)) {
+    if (BASE_TEMPLATE_KEYS.has(k.toLowerCase())) continue;
+    if (v === null || v === undefined || v === false) continue;
+    if (typeof v === 'string' && v.trim() === '') continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    return true;
+  }
+  return false;
+}
+
 interface LearnedTemplate {
   url: string;
   method: 'GET' | 'POST';
@@ -78,6 +116,7 @@ interface LearnedTemplate {
   queryTemplate?: Record<string, string>;
   tab: CourseCategoryTab;
   teachingClassType?: string;
+  isFiltered?: boolean;
 }
 
 function getPageWindow(): Window & typeof globalThis {
@@ -690,6 +729,13 @@ export class SeuNewxkAdapter implements PortalAdapter {
   ): void {
     for (const [k, v] of Object.entries(headers)) {
       if (/^(authorization|token|batchid|content-type|x-requested-with)$/i.test(k) && v) {
+        const lower = k.toLowerCase();
+        // Deduplicate case-insensitively so the freshest token always overrides earlier casing
+        for (const existingKey of Object.keys(this.runtimeHeaders)) {
+          if (existingKey.toLowerCase() === lower && existingKey !== k) {
+            delete this.runtimeHeaders[existingKey];
+          }
+        }
         this.runtimeHeaders[k] = v;
       }
     }
@@ -765,16 +811,22 @@ export class SeuNewxkAdapter implements PortalAdapter {
         // ignore
       }
 
-      this.templates.set(inferredTab, {
-        url: rawUrl,
-        method: method === 'POST' ? 'POST' : 'GET',
-        headers: { ...headers },
-        contentType: parsedBody.contentType,
-        bodyTemplate: bodyObj ? { ...bodyObj } : undefined,
-        queryTemplate,
-        tab: inferredTab,
-        teachingClassType: rawClassType || undefined,
-      });
+      const isFiltered = isTemplateBodyFiltered(bodyObj);
+      const prevTpl = this.templates.get(inferredTab);
+      // Clean-priority rule: never let a search-filtered request overwrite an already-learned clean full-tab template
+      if (!prevTpl || prevTpl.isFiltered || !isFiltered) {
+        this.templates.set(inferredTab, {
+          url: rawUrl,
+          method: method === 'POST' ? 'POST' : 'GET',
+          headers: { ...headers },
+          contentType: parsedBody.contentType,
+          bodyTemplate: bodyObj ? { ...bodyObj } : undefined,
+          queryTemplate,
+          tab: inferredTab,
+          teachingClassType: rawClassType || undefined,
+          isFiltered,
+        });
+      }
     }
 
     if (rows.length > 0) {
@@ -825,10 +877,13 @@ export class SeuNewxkAdapter implements PortalAdapter {
     const direct = this.templates.get(tab);
     if (direct) return direct;
 
-    // Sibling derivation: 金智 xsxk shares `/xsxk/elective/clazz/list` across tabs
+    // Sibling derivation: 金智 xsxk shares `/xsxk/elective/clazz/list` across tabs (prefer unfiltered sibling)
     const targetCode = DEFAULT_TAB_TO_CLASS_TYPE[tab];
     if (targetCode) {
-      for (const sibling of this.templates.values()) {
+      const siblings = Array.from(this.templates.values()).sort(
+        (a, b) => Number(Boolean(a.isFiltered)) - Number(Boolean(b.isFiltered)),
+      );
+      for (const sibling of siblings) {
         if (
           sibling.bodyTemplate &&
           ('teachingClassType' in sibling.bodyTemplate || 'kclx' in sibling.bodyTemplate)
@@ -841,6 +896,7 @@ export class SeuNewxkAdapter implements PortalAdapter {
             bodyTemplate: clonedBody,
             tab,
             teachingClassType: targetCode,
+            isFiltered: isTemplateBodyFiltered(clonedBody),
           };
         }
       }
@@ -872,8 +928,9 @@ export class SeuNewxkAdapter implements PortalAdapter {
         headersMap.set(lower, [k, v]);
       }
     };
-    addHeaders(this.runtimeHeaders);
+    // Apply cached template headers first, then latest runtimeHeaders so refreshed auth/token always wins
     addHeaders(tpl.headers);
+    addHeaders(this.runtimeHeaders);
 
     const urlObj = new URL(tpl.url, location.origin);
     let bodyStr: string | undefined;
@@ -1000,11 +1057,14 @@ export class SeuNewxkAdapter implements PortalAdapter {
     }
 
     let pagesFetched = 1;
+    const total = first.total ?? first.rows.length;
+    // If server returned fewer rows than total, honor the server's actual page size instead of clamping up to 10
     const actualPageSize =
       first.rows.length > 0
-        ? Math.min(preferredPageSize, Math.max(first.rows.length, 10))
+        ? first.rows.length < total
+          ? first.rows.length
+          : Math.min(preferredPageSize, Math.max(first.rows.length, 10))
         : preferredPageSize;
-    const total = first.total ?? first.rows.length;
     const totalPages = Math.min(maxPages, Math.ceil(total / Math.max(1, actualPageSize)));
 
     const pendingPages: number[] = [];
@@ -1040,10 +1100,18 @@ export class SeuNewxkAdapter implements PortalAdapter {
       }
     }
 
-    let warning = partialWarning;
-    if (!warning && total > totalPages * actualPageSize) {
-      warning = `${tab} 共 ${total} 条，出于限流保护仅扫描前 ${totalPages} 页`;
+    const warningParts: string[] = [];
+    if (tpl.isFiltered) {
+      warningParts.push(
+        `检测到选课页「${CATEGORY_TAB_LABELS[tab]}」带有顶部搜索/筛选条件，本次仅拉取匹配结果；如需全量请在选课页清空筛选后重点该栏目`,
+      );
     }
+    if (partialWarning) {
+      warningParts.push(partialWarning);
+    } else if (total > totalPages * actualPageSize) {
+      warningParts.push(`${tab} 共 ${total} 条，出于限流保护仅扫描前 ${totalPages} 页`);
+    }
+    const warning = warningParts.length > 0 ? warningParts.join('；') : undefined;
 
     return { sections: allSections, pagesFetched, warning };
   }

@@ -147,6 +147,26 @@ describe('time-parser', () => {
       room: '教二-101',
     });
   });
+
+  it('parses repeated 节/第 period ranges like 第3节-第4节 and 3节-4节', () => {
+    const s1 = parseTimePlaceString('1-16周 星期一 第3节-第4节 教一-101');
+    expect(s1).toHaveLength(1);
+    expect(s1[0]).toMatchObject({
+      day: 1,
+      startPeriod: 3,
+      endPeriod: 4,
+      room: '教一-101',
+    });
+
+    const s2 = parseTimePlaceString('1-8周 星期五 11节-13节 教三-205');
+    expect(s2).toHaveLength(1);
+    expect(s2[0]).toMatchObject({
+      day: 5,
+      startPeriod: 11,
+      endPeriod: 13,
+      room: '教三-205',
+    });
+  });
 });
 
 describe('conflict engine & Stage-2 filtering', () => {

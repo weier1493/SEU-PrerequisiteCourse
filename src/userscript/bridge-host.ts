@@ -10,7 +10,7 @@ const GM_KEY_HEARTBEAT = 'xuanke_bridge_heartbeat_v1';
 const GM_KEY_REQUEST = 'xuanke_bridge_request_v1';
 const GM_KEY_RESPONSE = 'xuanke_bridge_response_v1';
 
-export const SCRIPT_VERSION = '1.0.7';
+export const SCRIPT_VERSION = '1.0.8';
 
 const EVENT_WEB_TO_TM = 'xuanke-bridge:web->tm';
 const EVENT_TM_TO_WEB = 'xuanke-bridge:tm->web';

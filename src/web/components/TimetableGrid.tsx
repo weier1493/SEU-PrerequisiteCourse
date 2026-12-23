@@ -154,11 +154,16 @@ export function TimetableGrid({
     conflictIds.add(pair.sectionB.id);
   }
 
-  // Gather sessions active in current week view per day
+  // Gather sessions active in current week view per day, plus unscheduled/online courses
   const byDay = new Map<Weekday, PlacedItem[]>();
   for (const d of days) byDay.set(d, []);
+  const unscheduledSections: TeachingSection[] = [];
 
   for (const section of selectedSections) {
+    if (section.sessions.length === 0) {
+      unscheduledSections.push(section);
+      continue;
+    }
     for (const session of section.sessions) {
       if (!byDay.has(session.day)) continue;
       if (!isSessionActiveInWeek(session, weekFilter)) continue;
@@ -354,6 +359,40 @@ export function TimetableGrid({
           });
         })}
       </div>
+
+      {/* Unscheduled / asynchronous online courses (sessions.length === 0) */}
+      {unscheduledSections.length > 0 && (
+        <div className="border-t border-slate-200 bg-slate-50/80 px-3.5 py-2.5 space-y-1.5">
+          <div className="text-[11px] font-semibold text-slate-700">
+            无固定上课时间 / 网课（{unscheduledSections.length} 门 · 已计入总学分与选课清单）
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {unscheduledSections.map((sec) => {
+              const isHighlighted = highlightedSectionId === sec.id;
+              return (
+                <button
+                  key={sec.id}
+                  type="button"
+                  onClick={() => onSelectSection(sec.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition cursor-pointer ${getCourseCardColor(
+                    sec,
+                  )} ${isHighlighted ? 'ring-2 ring-blue-500 ring-offset-1' : 'border-slate-200/90'}`}
+                  title={sec.rawTimePlace || '无固定上课时间，点击查看详情或移出'}
+                >
+                  <span className="text-[10px] px-1 py-0.2 rounded bg-white/80 text-slate-600">
+                    {COURSE_NATURE_LABELS[sec.nature]}
+                  </span>
+                  <span className="font-semibold">
+                    {sec.sportName ? `${sec.courseName} · ${sec.sportName}` : sec.courseName}
+                  </span>
+                  <span className="font-mono text-[10px] opacity-75">[{sec.sectionNo}]</span>
+                  <span className="text-[10px] opacity-80">{sec.credits}分</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

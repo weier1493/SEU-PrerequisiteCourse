@@ -163,7 +163,7 @@ export function parseTimePlaceString(raw: string): MeetingSession[] {
   const weekAtomReq = `${weekRange}\\s*(?:单|双)?周${weekParity}`;
   const weekPrefix = `((?<![-\\d\\u4e00-\\u9fa5])(?:${weekAtomOpt}\\s*[,，、]\\s*)*${weekAtomReq})`;
   const weekdayToken = '(?:星期|周)([一二三四五六日天1-7])';
-  const periodToken = '第?\\s*(\\d+)(?:\\s*-\\s*(\\d+))?\\s*节?';
+  const periodToken = '第?\\s*(\\d+)(?:\\s*节?\\s*-\\s*第?\\s*(\\d+))?\\s*节?';
 
   const anchorRegex = new RegExp(
     `(?:${weekPrefix}\\s*)?${weekdayToken}\\s*${periodToken}`,

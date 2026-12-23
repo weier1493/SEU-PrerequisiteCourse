@@ -101,9 +101,18 @@ export function Stage2Panel({
 
   const stage2Candidates = useMemo(() => {
     return allSections.filter(
-      (s) => s.nature === 'pe' || s.nature === 'elective' || s.nature === 'general',
+      (s) =>
+        s.nature === 'pe' ||
+        s.nature === 'elective' ||
+        s.nature === 'general' ||
+        s.nature === 'other',
     );
   }, [allSections]);
+
+  const hasOtherNature = useMemo(
+    () => stage2Candidates.some((s) => s.nature === 'other'),
+    [stage2Candidates],
+  );
 
   const subCategories = useMemo(() => {
     const set = new Set<string>();
@@ -114,6 +123,19 @@ export function Stage2Panel({
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'zh-CN'));
   }, [stage2Candidates, natureFilter]);
+
+  // Proactively reset stale sub-category / nature filters when options disappear
+  useEffect(() => {
+    if (subCategoryFilter !== 'all' && !subCategories.includes(subCategoryFilter)) {
+      setSubCategoryFilter('all');
+    }
+  }, [subCategoryFilter, subCategories]);
+
+  useEffect(() => {
+    if (natureFilter === 'other' && !hasOtherNature) {
+      setNatureFilter('all');
+    }
+  }, [natureFilter, hasOtherNature]);
 
   const filteredCandidates = useMemo(() => {
     return stage2Candidates
@@ -365,7 +387,8 @@ export function Stage2Panel({
               ['pe', '体育'],
               ['elective', '任选'],
               ['general', '通选'],
-            ] as const
+              ...(hasOtherNature ? ([['other', '其他']] as const) : []),
+            ] as ReadonlyArray<readonly ['all' | CourseNature, string]>
           ).map(([val, label]) => (
             <button
               key={val}
@@ -482,7 +505,9 @@ export function Stage2Panel({
                               ? 'bg-emerald-100 text-emerald-700'
                               : sec.nature === 'elective'
                                 ? 'bg-amber-100 text-amber-800'
-                                : 'bg-teal-100 text-teal-800'
+                                : sec.nature === 'general'
+                                  ? 'bg-teal-100 text-teal-800'
+                                  : 'bg-slate-200 text-slate-700'
                           }`}
                         >
                           {COURSE_NATURE_LABELS[sec.nature]}

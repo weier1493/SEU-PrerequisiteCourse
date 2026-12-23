@@ -123,11 +123,15 @@ export function App() {
     [selectedSections, weekFilter],
   );
 
-  // Compute conflict-free open slots from cached Stage-2 candidates synced with local preferences
+  // Compute conflict-free open slots from cached Stage-2 candidates (including 'other' fallback) synced with local preferences
   const stage2Pool = useMemo(
     () =>
       allSections.filter(
-        (s) => s.nature === 'pe' || s.nature === 'elective' || s.nature === 'general',
+        (s) =>
+          s.nature === 'pe' ||
+          s.nature === 'elective' ||
+          s.nature === 'general' ||
+          s.nature === 'other',
       ),
     [allSections],
   );
@@ -149,6 +153,16 @@ export function App() {
     () => computeAvailableSlots(occupiedMap, stage2PoolForSlots),
     [occupiedMap, stage2PoolForSlots],
   );
+
+  // Auto-reset activeSlotFilter back to 'all' if the filtered slot disappears (e.g. after plan switch or preference toggle)
+  useEffect(() => {
+    if (
+      activeSlotFilter !== 'all' &&
+      !availableSlots.some((slot) => slot.slotKey === activeSlotFilter)
+    ) {
+      setActiveSlotFilter('all');
+    }
+  }, [activeSlotFilter, availableSlots]);
 
   const detailSection = highlightedSectionId ? state.sectionsById[highlightedSectionId] ?? null : null;
 
@@ -193,6 +207,7 @@ export function App() {
 
   // Stage 1: pull/refresh compulsory + limited skeleton strictly from live portal (preserves plans & Stage-2 cache)
   const handlePullStage1 = async () => {
+    if (isPullingStage1 || isPullingStage2) return;
     setIsPullingStage1(true);
     try {
       const isLive = await ensureLivePortalReady();
@@ -249,6 +264,7 @@ export function App() {
 
   // Stage 2: pull/refresh full target tabs strictly from live portal (cached locally for instant plan switching)
   const handlePullStage2 = async (query: Stage2FilterQuery) => {
+    if (isPullingStage1 || isPullingStage2) return;
     setIsPullingStage2(true);
     try {
       const isLive = await ensureLivePortalReady();
@@ -390,6 +406,7 @@ export function App() {
       }
       const restored = buildInitialStateFromSnapshot(validated.snapshot);
       setState(restored);
+      setHighlightedSectionId(null);
       setActiveSlotFilter('all');
       const planHint = validated.snapshot.plans?.length
         ? `，已恢复 ${restored.plans.length} 套备份方案`
@@ -969,7 +986,7 @@ export function App() {
                   selectedSections={selectedSections}
                   allExclusiveGroups={allExclusiveGroups}
                   portalOnline={bridgeState.portalOnline}
-                  isPullingStage1={isPullingStage1}
+                  isPullingStage1={isPullingStage1 || isPullingStage2}
                   onPullStage1={() => void handlePullStage1()}
                   onToggleSection={handleToggleSection}
                   onSelectSectionDetail={handleSelectSectionDetail}
@@ -1006,7 +1023,7 @@ export function App() {
                   hideFull={hideFull}
                   onChangeHideFull={setHideFull}
                   portalOnline={bridgeState.portalOnline}
-                  isPullingStage2={isPullingStage2}
+                  isPullingStage2={isPullingStage2 || isPullingStage1}
                   lastStage2Stats={state.lastStage2Stats}
                   onPullStage2={(q) => void handlePullStage2(q)}
                   onToggleSection={handleToggleSection}

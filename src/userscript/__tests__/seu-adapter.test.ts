@@ -4,6 +4,7 @@ import {
   SeuNewxkAdapter,
   extractTotalFromPayload,
   inferTabFromRequest,
+  isTemplateBodyFiltered,
   normalizeSectionRows,
   sanitizeValueForProbe,
 } from '../adapters/seu-newxk';
@@ -233,5 +234,176 @@ describe('SEU newxk adapter calibrated against real probe payloads', () => {
     expect(snap.sections[0].sources).toEqual(['enrolled', 'recommended']);
     expect(snap.sections[0].remaining).toBe(10);
     expect(snap.completeTabs).toEqual(['enrolled', 'recommended']);
+  });
+
+  it('detects search-filtered templates, protects clean templates from overwrite, and warns on dirty-only pull', async () => {
+    expect(
+      isTemplateBodyFiltered({
+        teachingClassType: 'XGXK',
+        pageNumber: 1,
+        pageSize: 10,
+        orderBy: '',
+        campus: '1',
+        keyWord: '',
+        SFCT: null,
+        hideFull: false,
+      }),
+    ).toBe(false);
+    expect(
+      isTemplateBodyFiltered({
+        teachingClassType: 'XGXK',
+        pageNumber: 1,
+        pageSize: 10,
+        campus: '1',
+        keyWord: '心理',
+      }),
+    ).toBe(true);
+
+    vi.stubGlobal('location', { origin: 'https://newxk.urp.seu.edu.cn', href: 'https://newxk.urp.seu.edu.cn/xsxk' });
+    try {
+      const adapter = new SeuNewxkAdapter();
+      const record = (
+        adapter as unknown as {
+          recordObservedExchange: (
+            url: string,
+            method: string,
+            headers: Record<string, string>,
+            body: unknown,
+            json: unknown,
+          ) => void;
+          templates: Map<string, { bodyTemplate?: Record<string, unknown>; isFiltered?: boolean }>;
+        }
+      );
+
+      // 1. Clean template observed first
+      record.recordObservedExchange(
+        '/xsxk/elective/clazz/list',
+        'POST',
+        { token: 't1' },
+        JSON.stringify({ teachingClassType: 'XGXK', pageNumber: 1, pageSize: 10, orderBy: '', campus: '1' }),
+        { code: 200, data: { rows: [{ KCH: 'B00XL001', KCM: '心理学', KXH: '01', XGXKLB: '人文' }], total: 1 } },
+      );
+      expect(record.templates.get('general')?.isFiltered).toBe(false);
+
+      // 2. Subsequent search-filtered request must NOT overwrite the clean template
+      record.recordObservedExchange(
+        '/xsxk/elective/clazz/list',
+        'POST',
+        { Token: 't2' },
+        JSON.stringify({ teachingClassType: 'XGXK', pageNumber: 1, pageSize: 10, campus: '1', keyWord: '心理' }),
+        { code: 200, data: { rows: [{ KCH: 'B00XL002', KCM: '社会心理学', KXH: '01', XGXKLB: '人文' }], total: 1 } },
+      );
+      expect(record.templates.get('general')?.isFiltered).toBe(false);
+      expect(record.templates.get('general')?.bodyTemplate?.keyWord).toBeUndefined();
+
+      // 3. For a tab only seen with a filter, pull warns and a later clean click upgrades it
+      record.recordObservedExchange(
+        '/xsxk/elective/clazz/list',
+        'POST',
+        { Token: 't2' },
+        JSON.stringify({ teachingClassType: 'TYKC', pageNumber: 1, pageSize: 10, campus: '1', keyWord: '羽毛球' }),
+        { code: 200, data: { rows: [{ KCH: 'B18M0040', KCM: '体育IV', KXH: '01' }], total: 1 } },
+      );
+      expect(record.templates.get('pe')?.isFiltered).toBe(true);
+
+      const fetchSpy = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            code: 200,
+            data: { rows: [{ KCH: 'B18M0040', KCM: '体育IV', KXH: '01' }], total: 1 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+      vi.stubGlobal('window', { fetch: fetchSpy, setTimeout, clearTimeout });
+
+      const pulledDirty = await adapter.fetchStage2({
+        targetTabs: ['pe'],
+        occupiedMap: {},
+        excludeConflicts: false,
+      });
+      expect(pulledDirty.stats.warnings.join(' ')).toContain('顶部搜索/筛选条件');
+
+      // Latest runtimeHeaders ('t2') must override stale tpl.headers ('t1') on 'general'
+      await adapter.fetchStage2({
+        targetTabs: ['general'],
+        occupiedMap: {},
+        excludeConflicts: false,
+      });
+      const lastCallInit = fetchSpy.mock.calls[fetchSpy.mock.calls.length - 1][1] as {
+        headers: Record<string, string>;
+      };
+      const tokenHeader = Object.entries(lastCallInit.headers).find(
+        ([k]) => k.toLowerCase() === 'token',
+      )?.[1];
+      expect(tokenHeader).toBe('t2');
+
+      // Clearing search box upgrades 'pe' template to clean
+      record.recordObservedExchange(
+        '/xsxk/elective/clazz/list',
+        'POST',
+        { Token: 't3' },
+        JSON.stringify({ teachingClassType: 'TYKC', pageNumber: 1, pageSize: 10, orderBy: '', campus: '1' }),
+        { code: 200, data: { rows: [{ KCH: 'B18M0040', KCM: '体育IV', KXH: '01' }], total: 1 } },
+      );
+      expect(record.templates.get('pe')?.isFiltered).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('honors server-enforced small page sizes (< 10) instead of skipping trailing pages', async () => {
+    vi.stubGlobal('location', { origin: 'https://newxk.urp.seu.edu.cn', href: 'https://newxk.urp.seu.edu.cn/xsxk' });
+    try {
+      const adapter = new SeuNewxkAdapter();
+      const makeRows = (page: number) =>
+        Array.from({ length: 6 }, (_, i) => ({
+          KCH: `B00X${page}${i}`,
+          KCM: `通选课${page}-${i}`,
+          KXH: '01',
+          XGXKLB: '人文',
+        }));
+
+      const record = adapter as unknown as {
+        recordObservedExchange: (
+          url: string,
+          method: string,
+          headers: Record<string, string>,
+          body: unknown,
+          json: unknown,
+        ) => void;
+      };
+      record.recordObservedExchange(
+        '/xsxk/elective/clazz/list',
+        'POST',
+        {},
+        JSON.stringify({ teachingClassType: 'XGXK', pageNumber: 1, pageSize: 6, campus: '1' }),
+        { code: 200, data: { rows: makeRows(1), total: 18 } },
+      );
+
+      const fetchedPages: number[] = [];
+      const fetchSpy = vi.fn().mockImplementation((_url: string, init?: { body?: string }) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { pageNumber: number };
+        fetchedPages.push(body.pageNumber);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ code: 200, data: { rows: makeRows(body.pageNumber), total: 18 } }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      });
+      vi.stubGlobal('window', { fetch: fetchSpy, setTimeout, clearTimeout });
+
+      const res = await adapter.fetchStage2({
+        targetTabs: ['general'],
+        occupiedMap: {},
+        excludeConflicts: false,
+      });
+      expect(fetchedPages.sort()).toEqual([1, 2, 3]);
+      expect(res.stats.pagesFetched).toBe(3);
+      expect(res.sections).toHaveLength(18);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
