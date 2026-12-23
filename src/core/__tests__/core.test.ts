@@ -11,6 +11,7 @@ import {
   formatWeeksCompact,
   generateCheatSheetText,
   generateSelectionCsv,
+  mergeTeachingSection,
   parseTimePlaceString,
   parseWeekExpression,
   validateCourseSnapshot,
@@ -39,6 +40,7 @@ function makeSection(overrides: Partial<TeachingSection> & { rawTimePlace: strin
     remarks: overrides.remarks ?? [],
     sportName: overrides.sportName,
     generalCategory: overrides.generalCategory,
+    isPreEnrolled: overrides.isPreEnrolled,
     isEnglish: overrides.isEnglish,
   };
 }
@@ -331,5 +333,137 @@ describe('conflict engine & Stage-2 filtering', () => {
       sections: [algo],
     });
     expect(validation.ok).toBe(true);
+  });
+
+  it('detects conflicts even when discrete week arrays are unsorted', () => {
+    const a = makeSection({
+      courseCode: 'UNSORT1',
+      rawTimePlace: '1,3周 星期二 3-4节',
+      sessions: [
+        {
+          day: 2,
+          startPeriod: 3,
+          endPeriod: 4,
+          weeks: [3, 1],
+          weekLabel: '1,3周',
+          room: '教一-101',
+        },
+      ],
+    });
+    const b = makeSection({
+      courseCode: 'UNSORT2',
+      rawTimePlace: '2,4,3周 星期二 3-4节',
+      sessions: [
+        {
+          day: 2,
+          startPeriod: 3,
+          endPeriod: 4,
+          weeks: [2, 4, 3],
+          weekLabel: '2-4周',
+          room: '教一-102',
+        },
+      ],
+    });
+
+    const conflicts = findSectionConflicts(b, [a]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0].overlaps[0].weeks).toEqual([3]);
+
+    const occ = buildOccupiedMap([a]);
+    const hits = conflictsWithOccupiedMap(b, occ);
+    expect(hits).toHaveLength(2);
+    expect(hits[0].weeks).toEqual([3]);
+  });
+
+  it('merges cross-tab section observations without losing isPreEnrolled or sources', () => {
+    const fromEnrolled = makeSection({
+      courseCode: 'B18M0040',
+      sectionNo: '62',
+      nature: 'other',
+      sourceTab: 'enrolled',
+      isPreEnrolled: true,
+      rawTimePlace: '1-16周 星期一 8-9节 三号馆',
+    });
+    const fromPe = makeSection({
+      courseCode: 'B18M0040',
+      sectionNo: '62',
+      nature: 'pe',
+      sourceTab: 'pe',
+      sportName: '羽毛球课',
+      isPreEnrolled: false,
+      remaining: 5,
+      rawTimePlace: '1-16周 星期一 8-9节 三号馆',
+    });
+
+    const merged = mergeTeachingSection(fromEnrolled, fromPe);
+    expect(merged.isPreEnrolled).toBe(true);
+    expect(merged.nature).toBe('pe');
+    expect(merged.sportName).toBe('羽毛球课');
+    expect(merged.remaining).toBe(5);
+    expect(merged.sources).toEqual(['enrolled', 'pe']);
+  });
+
+  it('validates snapshot integrity strictly including plans and rejects prototype pollution', () => {
+    const baseMeta = {
+      schoolId: 'seu',
+      schoolName: '东南大学',
+      semester: '2026-2027春',
+      batchName: '预选课',
+      allowCrossCampus: false,
+      allowConflict: false,
+      capturedAt: new Date().toISOString(),
+      stage: 'stage1' as const,
+    };
+
+    expect(
+      validateCourseSnapshot({
+        schemaVersion: '1.0.0',
+        meta: baseMeta,
+        sections: [{ ...algo, id: '__proto__' }],
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      validateCourseSnapshot({
+        schemaVersion: '1.0.0',
+        meta: baseMeta,
+        sections: [
+          algo,
+          { ...mao, id: algo.id }, // Duplicate id with different courseCode
+        ],
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      validateCourseSnapshot({
+        schemaVersion: '1.0.0',
+        meta: baseMeta,
+        sections: [algo],
+        plans: [
+          {
+            id: 'plan-a',
+            name: '方案 A',
+            selectedIds: ['NON_EXISTENT#01'],
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+      }).ok,
+    ).toBe(false);
+
+    const validWithPlans = validateCourseSnapshot({
+      schemaVersion: '1.0.0',
+      meta: baseMeta,
+      sections: [algo, mao],
+      plans: [
+        { id: 'plan-a', name: '方案 A', selectedIds: [algo.id], updatedAt: '2026-12-23T00:00:00Z' },
+        { id: 'plan-b', name: '方案 B', selectedIds: [algo.id, mao.id], updatedAt: '2026-12-23T00:00:00Z' },
+      ],
+      activePlanId: 'plan-b',
+    });
+    expect(validWithPlans.ok).toBe(true);
+    if (validWithPlans.ok) {
+      expect(validWithPlans.snapshot.plans).toHaveLength(2);
+      expect(validWithPlans.snapshot.activePlanId).toBe('plan-b');
+    }
   });
 });

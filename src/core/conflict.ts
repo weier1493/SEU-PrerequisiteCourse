@@ -1,4 +1,5 @@
 import type {
+  CourseCategoryTab,
   ExclusiveGroup,
   MeetingSession,
   OccupiedSlotMap,
@@ -7,6 +8,57 @@ import type {
   Weekday,
 } from './schema';
 import { WEEKDAY_SHORT_LABELS } from './schema';
+
+/**
+ * Merges two observations of the same TeachingSection across tabs/refreshes
+ * without losing cross-tab sources, pre-enrolled flag, or specialized metadata.
+ */
+export function mergeTeachingSection(
+  existing: TeachingSection | undefined,
+  incoming: TeachingSection,
+): TeachingSection {
+  const incomingSources: CourseCategoryTab[] =
+    incoming.sources && incoming.sources.length > 0 ? incoming.sources : [incoming.sourceTab];
+
+  if (!existing) {
+    return {
+      ...incoming,
+      sources: Array.from(new Set(incomingSources)),
+    };
+  }
+
+  const existingSources: CourseCategoryTab[] =
+    existing.sources && existing.sources.length > 0 ? existing.sources : [existing.sourceTab];
+  const mergedSources = Array.from(new Set<CourseCategoryTab>([...existingSources, ...incomingSources]));
+
+  // Keep specialized nature (pe/general) if another tab (e.g. enrolled/all) returned generic nature
+  const keepExistingNature =
+    ((existing.nature === 'pe' || existing.nature === 'general') &&
+      incoming.nature !== 'pe' &&
+      incoming.nature !== 'general') ||
+    ((existing.nature === 'compulsory' || existing.nature === 'limited') &&
+      incoming.nature === 'other');
+
+  const useExistingSessions =
+    incoming.sessions.length === 0 && !incoming.rawTimePlace && existing.sessions.length > 0;
+
+  return {
+    ...incoming,
+    nature: keepExistingNature ? existing.nature : incoming.nature,
+    sourceTab: incoming.sourceTab || existing.sourceTab,
+    sources: mergedSources,
+    isPreEnrolled: Boolean(existing.isPreEnrolled || incoming.isPreEnrolled),
+    sportName: incoming.sportName || existing.sportName,
+    generalCategory: incoming.generalCategory || existing.generalCategory,
+    campus: incoming.campus || existing.campus,
+    department: incoming.department || existing.department,
+    teachers: incoming.teachers.length > 0 ? incoming.teachers : existing.teachers,
+    sessions: useExistingSessions ? existing.sessions : incoming.sessions,
+    rawTimePlace: incoming.rawTimePlace || existing.rawTimePlace,
+    fetchedAt: incoming.fetchedAt || existing.fetchedAt,
+    remarks: incoming.remarks.length > 0 ? incoming.remarks : existing.remarks,
+  };
+}
 
 export function makeSlotKey(day: Weekday, period: number): string {
   return `${day}-${period}`;
@@ -37,22 +89,14 @@ export function buildOccupiedMap(sections: TeachingSection[]): OccupiedSlotMap {
   return map;
 }
 
-function intersectSorted(a: number[], b: number[]): number[] {
-  const res: number[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) {
-      res.push(a[i]);
-      i++;
-      j++;
-    } else if (a[i] < b[j]) {
-      i++;
-    } else {
-      j++;
-    }
+function intersectWeeks(a: number[], b: number[]): number[] {
+  if (a.length === 0 || b.length === 0) return [];
+  const other = new Set(b);
+  const common = new Set<number>();
+  for (const w of a) {
+    if (other.has(w)) common.add(w);
   }
-  return res;
+  return Array.from(common).sort((x, y) => x - y);
 }
 
 export interface SessionOverlap {
@@ -70,7 +114,7 @@ export function checkSessionOverlap(
   const pEnd = Math.min(a.endPeriod, b.endPeriod);
   if (pStart > pEnd) return null;
 
-  const weeks = intersectSorted(a.weeks, b.weeks);
+  const weeks = intersectWeeks(a.weeks, b.weeks);
   if (weeks.length === 0) return null;
 
   const periods: number[] = [];
@@ -135,7 +179,7 @@ export function conflictsWithOccupiedMap(
     for (let p = s.startPeriod; p <= s.endPeriod; p++) {
       const occWeeks = occupiedMap[makeSlotKey(s.day, p)];
       if (!occWeeks || occWeeks.length === 0) continue;
-      const common = intersectSorted(s.weeks, occWeeks);
+      const common = intersectWeeks(s.weeks, occWeeks);
       if (common.length > 0) {
         hits.push({ day: s.day, period: p, weeks: common });
       }

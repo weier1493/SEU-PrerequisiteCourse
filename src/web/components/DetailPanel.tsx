@@ -90,6 +90,11 @@ export function DetailPanel({
           <div className="text-slate-600 tabular-nums">
             容量 {section.capacity} · 已选 {section.enrolled} · 剩{' '}
             <strong className="text-slate-900">{section.remaining}</strong>
+            {section.fetchedAt && (
+              <span className="block text-[10px] text-slate-400 mt-0.5">
+                获取于 {new Date(section.fetchedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
+              </span>
+            )}
           </div>
         </div>
 

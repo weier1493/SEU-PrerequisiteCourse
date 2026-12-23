@@ -99,6 +99,10 @@ export interface TeachingSection {
   generalCategory?: string;
   sessions: MeetingSession[];
   rawTimePlace: string;
+  /** ISO timestamp when this section's quota/details were last fetched */
+  fetchedAt?: string;
+  /** All portal category tabs where this section was observed */
+  sources?: CourseCategoryTab[];
   capacity: number;
   enrolled: number;
   remaining: number;
@@ -131,11 +135,22 @@ export interface ExclusiveGroup {
   reason?: string;
 }
 
+export interface SavedPlanSnapshot {
+  id: string;
+  name: string;
+  selectedIds: string[];
+  updatedAt: string;
+}
+
 export interface CourseSnapshot {
   schemaVersion: string;
   meta: BatchMeta;
   sections: TeachingSection[];
   exclusiveGroups?: ExclusiveGroup[];
+  plans?: SavedPlanSnapshot[];
+  activePlanId?: string;
+  warnings?: string[];
+  completeTabs?: CourseCategoryTab[];
 }
 
 /**
@@ -164,6 +179,7 @@ export interface Stage2FetchStats {
   droppedByConflict: number;
   droppedByPreference: number;
   tabsFetched: CourseCategoryTab[];
+  completeTabs?: CourseCategoryTab[];
   pagesFetched: number;
   warnings: string[];
 }

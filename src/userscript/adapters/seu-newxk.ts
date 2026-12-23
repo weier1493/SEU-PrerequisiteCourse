@@ -2,7 +2,7 @@ import {
   BRIDGE_PROTOCOL,
   SCHEMA_VERSION,
   detectAutoExclusiveGroups,
-  filterStage2Candidates,
+  mergeTeachingSection,
   parseTimePlaceString,
   type BatchMeta,
   type CourseCategoryTab,
@@ -175,9 +175,8 @@ export function sanitizeValueForProbe(
 ): string | number | boolean | null {
   if (val === null || val === undefined) return null;
   if (typeof val === 'boolean') return val;
-  if (typeof val === 'number') return val;
 
-  // Match exact sensitive fields (avoid false positives like KXH = 课序号)
+  // Check sensitive keys BEFORE returning numbers so numeric student/user IDs are redacted too
   if (
     /^(xh|xm|token|authorization|cookie|secretval|secret|password|studentcode|studentid|studentname|usercode|userid|username|idcard|phone|mobile|sfzh)$/i.test(
       key,
@@ -186,6 +185,7 @@ export function sanitizeValueForProbe(
   ) {
     return '[REDACTED]';
   }
+  if (typeof val === 'number') return val;
   if (typeof val === 'string') {
     const masked = val
       .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[JWT_REDACTED]')
@@ -223,13 +223,15 @@ function extractRowsFromPayload(payload: unknown): Record<string, unknown>[] {
   return [];
 }
 
-function extractTotalFromPayload(payload: unknown): number | undefined {
+export function extractTotalFromPayload(payload: unknown): number | undefined {
   if (!payload || typeof payload !== 'object') return undefined;
   const obj = payload as Record<string, unknown>;
   const data =
     obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : null;
   const candidates = [data?.total, data?.totalCount, data?.count, obj.total, obj.totalCount];
   for (const c of candidates) {
+    // Guard against Number(null) === 0 and Number('') === 0 truncating pagination
+    if (c === null || c === undefined || c === '') continue;
     const n = Number(c);
     if (Number.isFinite(n) && n >= 0) return n;
   }
@@ -238,7 +240,7 @@ function extractTotalFromPayload(payload: unknown): number | undefined {
 
 function extractSectionNo(row: Record<string, unknown>, courseCode: string): string {
   const kxh = strVal(row, 'KXH', 'kxh', 'JXH', 'jxh', 'teachingClassNum', 'sectionNo');
-  if (kxh && kxh.length <= 6) return kxh;
+  if (kxh) return kxh;
 
   const jxbid = strVal(row, 'JXBID', 'jxbid', 'teachingClassID');
   if (jxbid && courseCode) {
@@ -249,10 +251,12 @@ function extractSectionNo(row: Record<string, unknown>, courseCode: string): str
     }
   }
 
-  const raw = kxh || jxbid;
-  const suffixMatch = raw.match(/(\d{1,3})$/);
-  if (suffixMatch) return suffixMatch[1];
-  return raw ? raw.slice(-4) : '01';
+  if (jxbid) {
+    const suffixMatch = jxbid.match(/(\d{1,3})$/);
+    if (suffixMatch) return suffixMatch[1];
+    return jxbid.slice(-4);
+  }
+  return '未知';
 }
 
 export function normalizeSectionRows(
@@ -382,13 +386,21 @@ function normalizeSingleRow(
   const isPreEnrolled = tab === 'enrolled' || strVal(row, 'SFYX', 'sfyx') === '1';
   const isEnglish = /全英文|英文|English/i.test(`${courseName} ${remarkParts.join(' ')}`);
 
+  const disambiguator =
+    strVal(row, 'JXBID', 'jxbid', 'teachingClassID') ||
+    [teacherRaw, rawTimePlace, sportName].filter(Boolean).join('|') ||
+    '01';
+  const idSuffix = sectionNo === '未知' ? `未知-${disambiguator}` : sectionNo;
+
   return {
-    id: `${courseCode || courseName}#${sectionNo}`,
+    id: `${courseCode || courseName}#${idSuffix}`,
     courseCode: courseCode || 'UNKNOWN',
     courseName: courseName || courseCode,
     sectionNo,
     nature,
     sourceTab: tab,
+    sources: [tab],
+    fetchedAt: new Date().toISOString(),
     credits,
     department,
     campus: campus || undefined,
@@ -768,7 +780,7 @@ export class SeuNewxkAdapter implements PortalAdapter {
     if (rows.length > 0) {
       const normalized = normalizeSectionRows(rows, inferredTab ?? 'recommended');
       for (const sec of normalized) {
-        this.capturedById.set(sec.id, sec);
+        this.capturedById.set(sec.id, mergeTeachingSection(this.capturedById.get(sec.id), sec));
       }
     }
 
@@ -786,7 +798,8 @@ export class SeuNewxkAdapter implements PortalAdapter {
   }
 
   private buildBatchMeta(stage: BatchMeta['stage']): BatchMeta {
-    const titleText = document.body?.innerText?.slice(0, 1200) ?? '';
+    const titleText =
+      typeof document !== 'undefined' ? (document.body?.innerText?.slice(0, 1200) ?? '') : '';
     const windowMatch = titleText.match(
       /(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\s*[至~～-]\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)/,
     );
@@ -923,6 +936,10 @@ export class SeuNewxkAdapter implements PortalAdapter {
       return { rows: [], sessionExpired: true };
     }
 
+    if (!res.ok) {
+      throw new Error(`选课接口返回异常 HTTP ${res.status}`);
+    }
+
     const contentType = res.headers.get('content-type') ?? '';
     if (!contentType.includes('json')) {
       const text = await res.text();
@@ -933,7 +950,7 @@ export class SeuNewxkAdapter implements PortalAdapter {
         const parsed = JSON.parse(text) as unknown;
         return { rows: extractRowsFromPayload(parsed), total: extractTotalFromPayload(parsed) };
       } catch {
-        return { rows: [] };
+        throw new Error('选课接口响应格式异常，请确认登录状态后重试');
       }
     }
 
@@ -978,7 +995,9 @@ export class SeuNewxkAdapter implements PortalAdapter {
     }
 
     const allSections = normalizeSectionRows(first.rows, tab);
-    for (const sec of allSections) this.capturedById.set(sec.id, sec);
+    for (const sec of allSections) {
+      this.capturedById.set(sec.id, mergeTeachingSection(this.capturedById.get(sec.id), sec));
+    }
 
     let pagesFetched = 1;
     const actualPageSize =
@@ -991,27 +1010,38 @@ export class SeuNewxkAdapter implements PortalAdapter {
     const pendingPages: number[] = [];
     for (let p = 2; p <= totalPages; p++) pendingPages.push(p);
 
+    let partialWarning: string | undefined;
     for (let i = 0; i < pendingPages.length; i += 2) {
       const batch = pendingPages.slice(i, i + 2);
       await sleep(180);
-      const results = await Promise.all(
+      const settled = await Promise.allSettled(
         batch.map((p) => this.executeTemplatePage(tpl, p, actualPageSize)),
       );
-      for (const r of results) {
+      let hadFailure = false;
+      for (const item of settled) {
+        if (item.status === 'rejected') {
+          hadFailure = true;
+          continue;
+        }
+        const r = item.value;
         pagesFetched++;
         if (r.sessionExpired) {
           return { sections: allSections, pagesFetched, sessionExpired: true };
         }
         const normalized = normalizeSectionRows(r.rows, tab);
         for (const sec of normalized) {
-          this.capturedById.set(sec.id, sec);
+          this.capturedById.set(sec.id, mergeTeachingSection(this.capturedById.get(sec.id), sec));
           allSections.push(sec);
         }
       }
+      if (hadFailure) {
+        partialWarning = `${tab} 部分分页拉取失败，已保留成功获取的 ${allSections.length} 条记录`;
+        break;
+      }
     }
 
-    let warning: string | undefined;
-    if (total > totalPages * actualPageSize) {
+    let warning = partialWarning;
+    if (!warning && total > totalPages * actualPageSize) {
       warning = `${tab} 共 ${total} 条，出于限流保护仅扫描前 ${totalPages} 页`;
     }
 
@@ -1020,28 +1050,57 @@ export class SeuNewxkAdapter implements PortalAdapter {
 
   async fetchStage1(): Promise<CourseSnapshot> {
     const collected = new Map<string, TeachingSection>();
+    const warnings: string[] = [];
+    const completeTabs: CourseCategoryTab[] = [];
+    const freshEnrolledIds = new Set<string>();
 
     const tabs: CourseCategoryTab[] = ['enrolled', 'recommended'];
     for (const tab of tabs) {
-      const res = await this.pullTabPages(tab, 8);
-      if (res.sessionExpired) {
-        throw Object.assign(new Error('选课系统会话已过期，请在选课页重新登录后重试'), {
-          code: 'SESSION_EXPIRED',
-        });
+      try {
+        const res = await this.pullTabPages(tab, 8);
+        if (res.sessionExpired) {
+          throw Object.assign(new Error('选课系统会话已过期，请在选课页重新登录后重试'), {
+            code: 'SESSION_EXPIRED',
+          });
+        }
+        if (res.warning) {
+          warnings.push(res.warning);
+        } else if (res.pagesFetched > 0) {
+          completeTabs.push(tab);
+        }
+        for (const sec of res.sections) {
+          if (tab === 'enrolled' || sec.isPreEnrolled) {
+            freshEnrolledIds.add(sec.id);
+          }
+          collected.set(sec.id, mergeTeachingSection(collected.get(sec.id), sec));
+        }
+      } catch (err) {
+        const errObj = err as { code?: string; message?: string };
+        if (errObj?.code === 'SESSION_EXPIRED') throw err;
+        warnings.push(`${tab} 拉取失败：${errObj?.message || '网络异常'}`);
       }
-      for (const sec of res.sections) {
-        collected.set(sec.id, sec);
+    }
+
+    // If `enrolled` was freshly and completely fetched, reconcile stale `isPreEnrolled` flags
+    if (completeTabs.includes('enrolled')) {
+      for (const [id, sec] of this.capturedById.entries()) {
+        if (sec.isPreEnrolled && !freshEnrolledIds.has(id)) {
+          this.capturedById.set(id, { ...sec, isPreEnrolled: false });
+        }
       }
     }
 
     for (const sec of this.capturedById.values()) {
+      if (collected.has(sec.id)) continue;
+      const secSources = sec.sources ?? [sec.sourceTab];
       if (
-        sec.sourceTab === 'enrolled' ||
-        sec.sourceTab === 'recommended' ||
+        secSources.includes('enrolled') ||
+        secSources.includes('recommended') ||
+        sec.isPreEnrolled ||
         sec.nature === 'compulsory' ||
         sec.nature === 'limited'
       ) {
-        if (!collected.has(sec.id)) collected.set(sec.id, sec);
+        collected.set(sec.id, sec);
       }
     }
 
@@ -1058,56 +1117,71 @@ export class SeuNewxkAdapter implements PortalAdapter {
       meta: this.buildBatchMeta('stage1'),
       sections,
       exclusiveGroups: detectAutoExclusiveGroups(sections),
+      warnings: warnings.length > 0 ? warnings : undefined,
+      completeTabs,
     };
   }
 
   async fetchStage2(query: Stage2FilterQuery): Promise<Stage2FetchResult> {
     const maxPages = Math.min(20, Math.max(1, query.maxPagesPerTab ?? 10));
-    const keptMap = new Map<string, TeachingSection>();
+    const mergedMap = new Map<string, TeachingSection>();
     const warnings: string[] = [];
     const tabsFetched: CourseCategoryTab[] = [];
+    const completeTabs: CourseCategoryTab[] = [];
     let scannedRaw = 0;
-    let droppedByConflict = 0;
-    let droppedByPreference = 0;
     let pagesFetched = 0;
 
     for (const tab of query.targetTabs) {
-      const pulled = await this.pullTabPages(tab, maxPages);
-      if (pulled.sessionExpired) {
-        throw Object.assign(
-          new Error('选课系统会话已过期，请在选课页重新登录后再拉取第 2 阶段'),
-          { code: 'SESSION_EXPIRED' },
-        );
-      }
-      if (pulled.warning) warnings.push(pulled.warning);
-      pagesFetched += pulled.pagesFetched;
-      tabsFetched.push(tab);
+      try {
+        const pulled = await this.pullTabPages(tab, maxPages);
+        if (pulled.sessionExpired) {
+          if (mergedMap.size === 0) {
+            throw Object.assign(
+              new Error('选课系统会话已过期，请在选课页重新登录后再拉取第 2 阶段'),
+              { code: 'SESSION_EXPIRED' },
+            );
+          }
+          warnings.push(`${tab} 会话已过期，已保留前面成功获取的栏目数据`);
+          continue;
+        }
+        if (pulled.warning) {
+          warnings.push(pulled.warning);
+        } else if (pulled.pagesFetched > 0) {
+          completeTabs.push(tab);
+        }
+        pagesFetched += pulled.pagesFetched;
+        tabsFetched.push(tab);
 
-      const rawTabSections =
-        tab === 'recommended'
-          ? pulled.sections.filter((s) => s.nature === 'elective' || s.nature === 'limited')
-          : pulled.sections;
+        const rawTabSections =
+          tab === 'recommended'
+            ? pulled.sections.filter((s) => s.nature === 'elective' || s.nature === 'limited')
+            : pulled.sections;
 
-      scannedRaw += rawTabSections.length;
+        scannedRaw += rawTabSections.length;
 
-      const filtered = filterStage2Candidates(rawTabSections, query);
-      droppedByConflict += filtered.droppedByConflict;
-      droppedByPreference += filtered.droppedByPreference;
-
-      for (const sec of filtered.kept) {
-        keptMap.set(sec.id, sec);
+        // Return full tab sections without dropping A-conflicting rows so switching plans
+        // or adjusting local filters never loses candidates.
+        for (const sec of rawTabSections) {
+          const prev = mergedMap.get(sec.id) ?? this.capturedById.get(sec.id);
+          mergedMap.set(sec.id, mergeTeachingSection(prev, sec));
+        }
+      } catch (err) {
+        const errObj = err as { code?: string; message?: string };
+        if (errObj?.code === 'SESSION_EXPIRED') throw err;
+        warnings.push(`${tab} 拉取失败：${errObj?.message || '网络异常'}`);
       }
     }
 
-    const keptSections = Array.from(keptMap.values());
+    const sections = Array.from(mergedMap.values());
     return {
-      sections: keptSections,
+      sections,
       stats: {
         scannedRaw,
-        keptAfterFilter: keptSections.length,
-        droppedByConflict,
-        droppedByPreference,
+        keptAfterFilter: sections.length,
+        droppedByConflict: 0,
+        droppedByPreference: 0,
         tabsFetched,
+        completeTabs,
         pagesFetched,
         warnings,
       },

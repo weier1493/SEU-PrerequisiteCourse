@@ -1,6 +1,6 @@
 {
   "name": "seu-xuanke-planner",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "private": true,
   "type": "module",
   "description": "轻量化、可复现的高校选课辅助工具（纯前端 Web 排课器 + 油猴两阶段只读采集脚本，东大 newxk 开箱即用）",

@@ -16,6 +16,7 @@ import {
   clearPersistedState,
   createEmptyPlannerState,
   loadPersistedState,
+  mergeRefreshedSections,
   pickDefaultCompulsoryIds,
   savePersistedState,
   toggleSectionInIds,
@@ -26,7 +27,7 @@ import { BridgeGuideModal } from '@web/components/BridgeGuideModal';
 import { ChecklistModal } from '@web/components/ChecklistModal';
 import { DetailPanel } from '@web/components/DetailPanel';
 import { SkeletonPanel } from '@web/components/SkeletonPanel';
-import { Stage2Panel } from '@web/components/Stage2Panel';
+import { Stage2Panel, type StudentGenderFilter } from '@web/components/Stage2Panel';
 import { TimetableGrid } from '@web/components/TimetableGrid';
 import {
   AlertTriangle,
@@ -66,7 +67,14 @@ export function App() {
 
   const [isPullingStage1, setIsPullingStage1] = useState(false);
   const [isPullingStage2, setIsPullingStage2] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err' | 'info'; text: string } | null>(null);
+
+  // Lifted real-time Stage-2 preferences so both timetable green slots and candidate list stay synced
+  const [avoidEarly8am, setAvoidEarly8am] = useState(false);
+  const [avoidEvening, setAvoidEvening] = useState(false);
+  const [studentGender, setStudentGender] = useState<StudentGenderFilter>('all');
+  const [hideFull, setHideFull] = useState(false);
 
   const [checklistOpen, setChecklistOpen] = useState(false);
   const [bridgeGuideOpen, setBridgeGuideOpen] = useState(false);
@@ -82,7 +90,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    savePersistedState(state);
+    setStorageError(savePersistedState(state));
   }, [state]);
 
   const showNotice = (type: 'ok' | 'err' | 'info', text: string) => {
@@ -115,7 +123,7 @@ export function App() {
     [selectedSections, weekFilter],
   );
 
-  // Compute conflict-free open slots from cached Stage-2 candidates (PE + electives + general)
+  // Compute conflict-free open slots from cached Stage-2 candidates synced with local preferences
   const stage2Pool = useMemo(
     () =>
       allSections.filter(
@@ -124,9 +132,22 @@ export function App() {
     [allSections],
   );
 
+  const stage2PoolForSlots = useMemo(
+    () =>
+      stage2Pool.filter((sec) => {
+        if (avoidEarly8am && sec.sessions.some((s) => s.startPeriod <= 2)) return false;
+        if (avoidEvening && sec.sessions.some((s) => s.endPeriod >= 11)) return false;
+        if (hideFull && sec.remaining <= 0 && sec.capacity > 0) return false;
+        if (studentGender === 'female' && sec.genderLimit === 'male') return false;
+        if (studentGender === 'male' && sec.genderLimit === 'female') return false;
+        return true;
+      }),
+    [stage2Pool, avoidEarly8am, avoidEvening, hideFull, studentGender],
+  );
+
   const availableSlots = useMemo(
-    () => computeAvailableSlots(occupiedMap, stage2Pool),
-    [occupiedMap, stage2Pool],
+    () => computeAvailableSlots(occupiedMap, stage2PoolForSlots),
+    [occupiedMap, stage2PoolForSlots],
   );
 
   const detailSection = highlightedSectionId ? state.sectionsById[highlightedSectionId] ?? null : null;
@@ -170,7 +191,7 @@ export function App() {
     }
   };
 
-  // Stage 1: pull compulsory + limited skeleton strictly from live portal
+  // Stage 1: pull/refresh compulsory + limited skeleton strictly from live portal (preserves plans & Stage-2 cache)
   const handlePullStage1 = async () => {
     setIsPullingStage1(true);
     try {
@@ -190,8 +211,34 @@ export function App() {
         );
         return;
       }
-      setState(buildInitialStateFromSnapshot(snapshot));
-      showNotice('ok', `已从选课页拉取第 1 阶段快照（${snapshot.sections.length} 条教学班）。`);
+      if (
+        allSections.length > 0 &&
+        state.meta.batchId &&
+        snapshot.meta.batchId &&
+        state.meta.batchId !== snapshot.meta.batchId
+      ) {
+        showNotice(
+          'err',
+          '检测到选课批次已变更：为避免混入不同学期/轮次的课程，请先点击「备份快照」保存旧方案，再点「清空重置」后重新拉取。',
+        );
+        return;
+      }
+      const hadExisting = allSections.length > 0;
+      setState((prev) =>
+        mergeRefreshedSections(prev, snapshot.sections, {
+          stage: 'stage1',
+          meta: snapshot.meta,
+          requestedTabs: ['enrolled', 'recommended'],
+          completeTabs: snapshot.completeTabs,
+          warnings: snapshot.warnings,
+        }),
+      );
+      showNotice(
+        snapshot.warnings?.length ? 'info' : 'ok',
+        hadExisting
+          ? `已无损刷新第 1 阶段课程（${snapshot.sections.length} 条），现有多方案、互斥组与第 2 阶段缓存均已保留。`
+          : `已从选课页拉取第 1 阶段快照（${snapshot.sections.length} 条教学班）。`,
+      );
       setActiveSlotFilter('all');
     } catch (err) {
       showNotice('err', (err as Error).message);
@@ -200,7 +247,7 @@ export function App() {
     }
   };
 
-  // Stage 2: on-demand conflict-free & preference-filtered pull strictly from live portal
+  // Stage 2: pull/refresh full target tabs strictly from live portal (cached locally for instant plan switching)
   const handlePullStage2 = async (query: Stage2FilterQuery) => {
     setIsPullingStage2(true);
     try {
@@ -212,24 +259,34 @@ export function App() {
         );
         return;
       }
+      if (
+        allSections.length > 0 &&
+        state.meta.batchId &&
+        bridgeState.heartbeat?.batchId &&
+        state.meta.batchId !== bridgeState.heartbeat.batchId
+      ) {
+        showNotice(
+          'err',
+          '检测到选课批次已变更：请先点击「备份快照」导出原方案，再点「清空重置」后重新拉取。',
+        );
+        return;
+      }
       const result = await bridgeClient.fetchStage2(query);
 
-      setState((prev) => {
-        const merged = { ...prev.sectionsById };
-        for (const sec of result.sections) {
-          merged[sec.id] = sec;
-        }
-        return {
-          ...prev,
-          sectionsById: merged,
+      setState((prev) =>
+        mergeRefreshedSections(prev, result.sections, {
+          stage: 'stage2',
+          requestedTabs: query.targetTabs,
+          completeTabs: result.stats.completeTabs,
+          warnings: result.stats.warnings,
           lastStage2Stats: result.stats,
-        };
-      });
+        }),
+      );
 
       setActiveSlotFilter('all');
       showNotice(
-        'ok',
-        `已从选课页完成第 2 阶段按需拉取：扫描 ${result.stats.scannedRaw} 条，剔除冲突 ${result.stats.droppedByConflict} 条，保留 ${result.stats.keptAfterFilter} 条并已缓存到本地。`,
+        result.stats.warnings.length > 0 ? 'info' : 'ok',
+        `已缓存所选栏目共 ${result.stats.keptAfterFilter} 个教学班到本地（扫描 ${result.stats.scannedRaw} 条）；切换方案或筛选条件将即时生效。`,
       );
     } catch (err) {
       showNotice('err', (err as Error).message);
@@ -296,7 +353,7 @@ export function App() {
     });
   };
 
-  // JSON Snapshot Export / Import
+  // JSON Snapshot Export / Import (includes saved multi-plan backups)
   const handleExportSnapshot = () => {
     const snapshot = buildSnapshotFromState(state);
     const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
@@ -310,7 +367,10 @@ export function App() {
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    showNotice('ok', `已导出标准课程快照 JSON（共 ${snapshot.sections.length} 条教学班）。`);
+    showNotice(
+      'ok',
+      `已导出标准快照 JSON（共 ${snapshot.sections.length} 条教学班、${state.plans.length} 套方案）。`,
+    );
   };
 
   const handleImportJsonFile = async (file: File) => {
@@ -322,11 +382,21 @@ export function App() {
         showNotice('err', `JSON 导入失败：${validated.error}`);
         return;
       }
-      setState(buildInitialStateFromSnapshot(validated.snapshot));
+      if (
+        allSections.length > 0 &&
+        !window.confirm('导入 JSON 快照将替换当前工作台的课程与排课方案，确认继续？')
+      ) {
+        return;
+      }
+      const restored = buildInitialStateFromSnapshot(validated.snapshot);
+      setState(restored);
       setActiveSlotFilter('all');
+      const planHint = validated.snapshot.plans?.length
+        ? `，已恢复 ${restored.plans.length} 套备份方案`
+        : '';
       showNotice(
         'ok',
-        `已成功导入快照「${validated.snapshot.meta.batchName}」（${validated.snapshot.sections.length} 条教学班）。`,
+        `已成功导入快照「${validated.snapshot.meta.batchName}」（${validated.snapshot.sections.length} 条教学班${planHint}）。`,
       );
     } catch (err) {
       showNotice('err', `无法解析 JSON 文件：${(err as Error).message}`);
@@ -474,6 +544,40 @@ export function App() {
       </header>
 
       <main className="max-w-[1440px] mx-auto px-4 pt-4 space-y-4">
+        {/* Storage Protection / Quota Alert */}
+        {storageError && (
+          <div className="rounded-xl px-4 py-2.5 text-xs flex items-center justify-between gap-3 border bg-red-50 border-red-200 text-red-900 no-print">
+            <span className="flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+              {storageError}
+            </span>
+          </div>
+        )}
+
+        {/* Refresh Diff / Partial Warning Notes */}
+        {state.refreshNotes && state.refreshNotes.length > 0 && (
+          <div className="rounded-xl px-4 py-2.5 text-xs border bg-amber-50 border-amber-200 text-amber-950 space-y-1 no-print">
+            <div className="flex items-center justify-between gap-2 font-semibold">
+              <span className="inline-flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                刷新变更与提醒（{state.refreshNotes.length}）
+              </span>
+              <button
+                type="button"
+                onClick={() => setState((prev) => ({ ...prev, refreshNotes: [] }))}
+                className="text-[11px] font-medium text-amber-800 hover:text-amber-950 cursor-pointer"
+              >
+                我知道了
+              </button>
+            </div>
+            <div className="max-h-28 overflow-y-auto space-y-0.5 text-[11px] text-amber-900">
+              {state.refreshNotes.map((item, idx) => (
+                <div key={idx}>• {item}</div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Toast Notice */}
         {notice && (
           <div
@@ -884,16 +988,23 @@ export function App() {
                 />
               )}
 
-              {sideTab === 'stage2' && (
+              <div className={sideTab === 'stage2' ? '' : 'hidden'}>
                 <Stage2Panel
                   allSections={allSections}
                   selectedIds={selectedIdsSet}
                   selectedSections={selectedSections}
-                  occupiedMap={occupiedMap}
                   allExclusiveGroups={allExclusiveGroups}
                   availableSlots={availableSlots}
                   activeSlotFilter={activeSlotFilter}
                   onChangeSlotFilter={setActiveSlotFilter}
+                  avoidEarly8am={avoidEarly8am}
+                  onChangeAvoidEarly8am={setAvoidEarly8am}
+                  avoidEvening={avoidEvening}
+                  onChangeAvoidEvening={setAvoidEvening}
+                  studentGender={studentGender}
+                  onChangeStudentGender={setStudentGender}
+                  hideFull={hideFull}
+                  onChangeHideFull={setHideFull}
                   portalOnline={bridgeState.portalOnline}
                   isPullingStage2={isPullingStage2}
                   lastStage2Stats={state.lastStage2Stats}
@@ -901,7 +1012,7 @@ export function App() {
                   onToggleSection={handleToggleSection}
                   onSelectSectionDetail={handleSelectSectionDetail}
                 />
-              )}
+              </div>
 
               {sideTab === 'detail' && (
                 <DetailPanel

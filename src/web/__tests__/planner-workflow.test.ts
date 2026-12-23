@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   SCHEMA_VERSION,
   buildOccupiedMap,
@@ -7,12 +7,19 @@ import {
   detectAutoExclusiveGroups,
   filterStage2Candidates,
   parseTimePlaceString,
+  validateCourseSnapshot,
   type CourseSnapshot,
   type TeachingSection,
 } from '@core/index';
 import {
   buildInitialStateFromSnapshot,
+  buildSnapshotFromState,
+  clearPersistedState,
   createEmptyPlannerState,
+  isCacheDamagedProtected,
+  loadPersistedState,
+  mergeRefreshedSections,
+  savePersistedState,
   toggleSectionInIds,
 } from '@web/store/planner-store';
 
@@ -135,5 +142,149 @@ describe('clean-slate planner workflow', () => {
     expect(selEnOs.some((s) => s.courseCode === 'BJSL0082')).toBe(false);
     expect(selEnOs.some((s) => s.courseCode === 'BJSL0083')).toBe(true);
     expect(computePlanStats(selEnOs, 1).hasSaturday).toBe(true);
+  });
+
+  it('preserves multi-plan selections, custom exclusive groups, and Stage-2 cache on Stage-1 refresh with diff alerts', () => {
+    const algo = sec('B09T0011', '算法设计与分析', '03', 'compulsory', 3, '1-8周 星期二 3-4节 教四-102');
+    const os = sec('BJSL0082', '操作系统', '03', 'compulsory', 4, '1-14周 星期一 6-7节 教四-201');
+    const pe = sec('B18M0040', '体育IV', '62', 'pe', 0.5, '1-16周 星期一 8-9节 三号馆', {
+      sportName: '羽毛球课',
+      sourceTab: 'pe',
+    });
+
+    const baseMeta = {
+      schoolId: 'seu',
+      schoolName: '东南大学',
+      semester: '2026-2027春',
+      batchId: 'batch-1',
+      batchName: '预选课',
+      allowCrossCampus: false,
+      allowConflict: false,
+      capturedAt: '2026-12-23T00:00:00Z',
+      stage: 'stage1' as const,
+    };
+
+    // Initial blank Stage-1 pull populates default skeleton
+    let state = mergeRefreshedSections(createEmptyPlannerState(), [algo, os], {
+      stage: 'stage1',
+      meta: baseMeta,
+      requestedTabs: ['enrolled', 'recommended'],
+      completeTabs: ['recommended'],
+    });
+    expect(state.plans[0].selectedIds).toHaveLength(2);
+
+    // Add Stage-2 PE, a custom exclusive group, and a second plan B
+    state = mergeRefreshedSections(state, [pe], {
+      stage: 'stage2',
+      requestedTabs: ['pe'],
+      completeTabs: ['pe'],
+    });
+    state = {
+      ...state,
+      customExclusiveGroups: [
+        { id: 'custom-1', name: '自定义组', courseCodes: ['B09T0011', 'BJSL0082'] },
+      ],
+      plans: [
+        { ...state.plans[0], selectedIds: [algo.id, os.id, pe.id] },
+        { id: 'plan-b', name: '方案 B', selectedIds: [algo.id, pe.id], updatedAt: '2026-12-23T01:00:00Z' },
+      ],
+      activePlanId: 'plan-b',
+    };
+
+    // Re-pull Stage 1 where algo changed teacher & moved onto OS's time slot (creating a new conflict in Plan A!)
+    const updatedAlgo: TeachingSection = {
+      ...algo,
+      teachers: ['新老师'],
+      rawTimePlace: '1-14周 星期一 6-7节 教四-205',
+      sessions: parseTimePlaceString('1-14周 星期一 6-7节 教四-205'),
+      remaining: 12,
+      isPreEnrolled: true,
+      sourceTab: 'enrolled',
+      sources: ['enrolled', 'recommended'],
+    };
+    const refreshed = mergeRefreshedSections(state, [updatedAlgo, os], {
+      stage: 'stage1',
+      meta: baseMeta,
+      requestedTabs: ['enrolled', 'recommended'],
+      completeTabs: ['enrolled', 'recommended'],
+    });
+
+    // Multi-plan, activePlanId, customExclusiveGroups, and Stage-2 PE all survive refresh!
+    expect(refreshed.plans).toHaveLength(2);
+    expect(refreshed.activePlanId).toBe('plan-b');
+    expect(refreshed.customExclusiveGroups).toHaveLength(1);
+    expect(refreshed.sectionsById[pe.id]).toBeDefined();
+    expect(refreshed.sectionsById[algo.id].isPreEnrolled).toBe(true);
+    expect(refreshed.sectionsById[algo.id].teachers).toEqual(['新老师']);
+
+    // Diff & new conflict notes reported cleanly
+    const notesText = (refreshed.refreshNotes ?? []).join('\n');
+    expect(notesText).toContain('任课教师变动');
+    expect(notesText).toContain('上课时间/地点变动');
+    expect(notesText).toContain('方案 A 新增时间冲突');
+  });
+
+  it('round-trips multi-plan backups via JSON snapshot export and import', () => {
+    const algo = sec('B09T0011', '算法设计与分析', '03', 'compulsory', 3, '1-8周 星期二 3-4节 教四-102');
+    const pe = sec('B18M0040', '体育IV', '62', 'pe', 0.5, '1-16周 星期一 8-9节 三号馆', {
+      sportName: '羽毛球课',
+      sourceTab: 'pe',
+    });
+
+    const state = {
+      ...createEmptyPlannerState(),
+      sectionsById: { [algo.id]: algo, [pe.id]: pe },
+      customExclusiveGroups: [{ id: 'g1', name: '自选互斥', courseCodes: [algo.courseCode, pe.courseCode] }],
+      plans: [
+        { id: 'plan-a', name: '方案 A', selectedIds: [algo.id], updatedAt: '2026-12-23T00:00:00Z' },
+        { id: 'plan-b', name: '方案 B', selectedIds: [algo.id, pe.id], updatedAt: '2026-12-23T01:00:00Z' },
+      ],
+      activePlanId: 'plan-b',
+    };
+
+    const exported = buildSnapshotFromState(state);
+    const validated = validateCourseSnapshot(JSON.parse(JSON.stringify(exported)));
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) return;
+
+    const restored = buildInitialStateFromSnapshot(validated.snapshot);
+    expect(restored.plans).toHaveLength(2);
+    expect(restored.activePlanId).toBe('plan-b');
+    expect(restored.plans[1].selectedIds).toEqual([algo.id, pe.id]);
+    expect(restored.customExclusiveGroups).toHaveLength(1);
+  });
+
+  it('protects damaged localStorage cache from overwrite and surfaces quota errors', () => {
+    const setItem = vi.fn(() => {
+      throw new Error('QuotaExceededError');
+    });
+    const removeItem = vi.fn();
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (key: string) => (key === 'seu_xuanke_planner_state_v2' ? '{broken-json' : null),
+        setItem,
+        removeItem,
+      },
+    });
+
+    try {
+      const loaded = loadPersistedState();
+      expect(Object.keys(loaded.sectionsById)).toHaveLength(0);
+      expect(isCacheDamagedProtected()).toBe(true);
+
+      const errWhileProtected = savePersistedState(loaded);
+      expect(errWhileProtected).toContain('损坏');
+      expect(setItem).not.toHaveBeenCalled();
+
+      clearPersistedState();
+      expect(isCacheDamagedProtected()).toBe(false);
+
+      const quotaErr = savePersistedState(loaded);
+      expect(setItem).toHaveBeenCalledTimes(1);
+      expect(quotaErr).toContain('存储空间不足');
+    } finally {
+      clearPersistedState();
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -4,6 +4,7 @@ import {
   SCHEMA_VERSION,
   type BatchMeta,
   type CourseSnapshot,
+  type SavedPlanSnapshot,
   type TeachingSection,
 } from './schema';
 
@@ -47,6 +48,7 @@ export function generateSelectionCsv(
     '容量/已选/剩余',
     '开课单位',
     '备注',
+    '余量获取时间',
   ];
 
   const rows: string[][] = [header];
@@ -76,6 +78,7 @@ export function generateSelectionCsv(
       capInfo,
       s.department,
       remarks,
+      s.fetchedAt ?? '',
     ]);
   }
 
@@ -93,6 +96,7 @@ export function generateSelectionCsv(
       '',
       meta.schoolName,
       `导出时间 ${new Date().toLocaleString('zh-CN')}`,
+      '',
     ]);
   }
 
@@ -158,17 +162,111 @@ export function validateCourseSnapshot(
     return { ok: false, error: '缺少 sections 课程教学班数组' };
   }
 
+  if (
+    obj.exclusiveGroups !== undefined &&
+    (!Array.isArray(obj.exclusiveGroups) ||
+      !obj.exclusiveGroups.every(
+        (g) =>
+          g &&
+          typeof g === 'object' &&
+          Array.isArray((g as Record<string, unknown>).courseCodes),
+      ))
+  ) {
+    return { ok: false, error: 'exclusiveGroups 互斥组格式错误' };
+  }
+
+  const seenIds = new Map<string, string>();
   for (let i = 0; i < obj.sections.length; i++) {
     const item = obj.sections[i] as Record<string, unknown> | null;
     if (
       !item ||
       typeof item !== 'object' ||
       typeof item.id !== 'string' ||
+      !item.id.trim() ||
+      item.id === '__proto__' ||
+      item.id === 'constructor' ||
+      item.id === 'prototype' ||
       typeof item.courseCode !== 'string' ||
       typeof item.courseName !== 'string' ||
-      !Array.isArray(item.sessions)
+      typeof item.sectionNo !== 'string' ||
+      typeof item.credits !== 'number' ||
+      !Number.isFinite(item.credits) ||
+      !Array.isArray(item.teachers) ||
+      !Array.isArray(item.remarks) ||
+      (item.sources !== undefined && !Array.isArray(item.sources)) ||
+      !Array.isArray(item.sessions) ||
+      !item.sessions.every((m) => {
+        if (!m || typeof m !== 'object') return false;
+        const ses = m as Record<string, unknown>;
+        return (
+          Number.isInteger(ses.day) &&
+          (ses.day as number) >= 1 &&
+          (ses.day as number) <= 7 &&
+          Number.isInteger(ses.startPeriod) &&
+          Number.isInteger(ses.endPeriod) &&
+          (ses.startPeriod as number) >= 1 &&
+          (ses.endPeriod as number) >= (ses.startPeriod as number) &&
+          (ses.endPeriod as number) <= 30 &&
+          Array.isArray(ses.weeks) &&
+          ses.weeks.every((w) => Number.isInteger(w) && (w as number) >= 1 && (w as number) <= 30)
+        );
+      })
     ) {
-      return { ok: false, error: `第 ${i + 1} 条教学班记录缺少必要字段 (id/courseCode/courseName/sessions)` };
+      return {
+        ok: false,
+        error: `第 ${i + 1} 条教学班记录格式无效或缺少必要字段 (id/courseCode/courseName/sectionNo/credits/sessions)`,
+      };
+    }
+
+    const identity = `${item.courseCode}\0${item.sectionNo}`;
+    const prevIdentity = seenIds.get(item.id);
+    if (prevIdentity && prevIdentity !== identity) {
+      return {
+        ok: false,
+        error: `教学班 ID "${item.id}" 重复且对应的课程号或班号不一致`,
+      };
+    }
+    seenIds.set(item.id, identity);
+  }
+
+  let validatedPlans: SavedPlanSnapshot[] | undefined;
+  let validatedActivePlanId: string | undefined;
+  if (obj.plans !== undefined) {
+    if (!Array.isArray(obj.plans) || obj.plans.length === 0) {
+      return { ok: false, error: 'plans 方案列表格式错误' };
+    }
+    const parsedPlans: SavedPlanSnapshot[] = [];
+    for (let i = 0; i < obj.plans.length; i++) {
+      const p = obj.plans[i] as Record<string, unknown> | null;
+      if (
+        !p ||
+        typeof p !== 'object' ||
+        typeof p.id !== 'string' ||
+        !p.id.trim() ||
+        typeof p.name !== 'string' ||
+        !Array.isArray(p.selectedIds) ||
+        !p.selectedIds.every((id) => typeof id === 'string' && seenIds.has(id))
+      ) {
+        return {
+          ok: false,
+          error: `第 ${i + 1} 套备份方案格式无效或引用了不存在的教学班 ID`,
+        };
+      }
+      parsedPlans.push({
+        id: p.id,
+        name: p.name,
+        selectedIds: [...new Set(p.selectedIds as string[])],
+        updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+      });
+    }
+    validatedPlans = parsedPlans;
+    if (
+      typeof obj.activePlanId === 'string' &&
+      parsedPlans.some((p) => p.id === obj.activePlanId)
+    ) {
+      validatedActivePlanId = obj.activePlanId;
+    } else {
+      validatedActivePlanId = parsedPlans[0].id;
     }
   }
 
@@ -179,6 +277,8 @@ export function validateCourseSnapshot(
     exclusiveGroups: Array.isArray(obj.exclusiveGroups)
       ? (obj.exclusiveGroups as CourseSnapshot['exclusiveGroups'])
       : undefined,
+    plans: validatedPlans,
+    activePlanId: validatedActivePlanId,
   };
 
   return { ok: true, snapshot };

@@ -10,7 +10,7 @@ const GM_KEY_HEARTBEAT = 'xuanke_bridge_heartbeat_v1';
 const GM_KEY_REQUEST = 'xuanke_bridge_request_v1';
 const GM_KEY_RESPONSE = 'xuanke_bridge_response_v1';
 
-export const SCRIPT_VERSION = '1.0.6';
+export const SCRIPT_VERSION = '1.0.7';
 
 const EVENT_WEB_TO_TM = 'xuanke-bridge:web->tm';
 const EVENT_TM_TO_WEB = 'xuanke-bridge:tm->web';
@@ -119,7 +119,7 @@ export function startPortalBridgeHost(
           });
           return;
         }
-        onActivity?.(`收到排课器请求：正在按空槽拉取 ${req.payload.targetTabs.join(', ')}…`);
+        onActivity?.(`收到排课器请求：正在拉取栏目 ${req.payload.targetTabs.join(', ')}…`);
         const stage2 = await adapter.fetchStage2(req.payload);
         pushHeartbeat();
         onActivity?.(

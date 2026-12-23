@@ -246,9 +246,13 @@ export function SkeletonPanel({
           ) : (
             <DownloadCloud className="w-3.5 h-3.5" />
           )}
-          {portalOnline
-            ? '从已登录选课页拉取第 1 阶段（必选/限选）'
-            : '连接选课页并拉取第 1 阶段（必选/限选）'}
+          {allSections.length > 0
+            ? portalOnline
+              ? '无损刷新第 1 阶段（保留现有方案）'
+              : '连接选课页并刷新第 1 阶段'
+            : portalOnline
+              ? '从已登录选课页拉取第 1 阶段（必选/限选）'
+              : '连接选课页并拉取第 1 阶段（必选/限选）'}
         </button>
       </div>
 
