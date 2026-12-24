@@ -20,6 +20,8 @@ import {
   pickDefaultCompulsoryIds,
   reconcileChecklistOrder,
   savePersistedState,
+  sameTerm,
+  hasRound,
   toggleSectionInIds,
   type PlannerPersistedState,
   type SavedPlan,
@@ -231,7 +233,7 @@ export function App() {
       if (!isLive) {
         showNotice(
           'err',
-          '未检测到在线的东大选课页：请先登录 https://newxk.urp.seu.edu.cn/ 并点击一次「系统推荐课程」，再回来点击拉取（也可点右上角「导入 JSON」载入已有快照）。',
+          '未检测到在线的东大选课页：请先登录 https://newxk.urp.seu.edu.cn/ 并点击一次当前轮次的课程栏目（系统推荐、微专业或重修），再回来点击拉取（也可点右上角「导入 JSON」载入已有快照）。',
         );
         return;
       }
@@ -239,21 +241,14 @@ export function App() {
       if (snapshot.sections.length === 0) {
         showNotice(
           'err',
-          '未拉取到必选/限选课程：请先在东大选课页点一下「系统推荐课程」让油猴学习接口模板，再重试。',
+          '当前轮次未返回课程：请先在东大选课页点一下当前轮次的课程栏目（系统推荐、微专业或重修）让油猴学习接口模板，再重试。',
         );
         return;
       }
-      if (
-        allSections.length > 0 &&
-        state.meta.batchId &&
-        snapshot.meta.batchId &&
-        state.meta.batchId !== snapshot.meta.batchId
-      ) {
-        showNotice(
-          'err',
-          '检测到选课批次已变更：为避免混入不同学期/轮次的课程，请先点击「备份快照」保存旧方案，再点「清空重置」后重新拉取。',
-        );
-        return;
+      const nextId = snapshot.meta.batchId;
+      const changed = allSections.length > 0 && nextId && !hasRound(state.meta, nextId);
+      if (changed && !sameTerm(state.meta, snapshot.meta)) {
+        throw new Error('无法确认两个轮次属于同一学期。请核对学期并备份当前方案后再切换。');
       }
       const hadExisting = allSections.length > 0;
       setState((prev) =>
@@ -267,9 +262,11 @@ export function App() {
       );
       showNotice(
         snapshot.warnings?.length ? 'info' : 'ok',
-        hadExisting
-          ? `已无损刷新第 1 阶段课程（${snapshot.sections.length} 条），现有多方案、互斥组与第 2 阶段缓存均已保留。`
-          : `已从选课页拉取第 1 阶段快照（${snapshot.sections.length} 条教学班）。`,
+        changed
+          ? `已合并本轮 ${snapshot.sections.length} 个教学班，可与原课表一起排课。`
+          : hadExisting
+            ? `已无损刷新第 1 阶段课程（${snapshot.sections.length} 条），现有多方案、互斥组与第 2 阶段缓存均已保留。`
+            : `已从选课页拉取第 1 阶段快照（${snapshot.sections.length} 条教学班）。`,
       );
       setActiveSlotFilter('all');
     } catch (err) {
@@ -294,21 +291,26 @@ export function App() {
       }
       if (
         allSections.length > 0 &&
-        state.meta.batchId &&
         bridgeState.heartbeat?.batchId &&
-        state.meta.batchId !== bridgeState.heartbeat.batchId
+        !hasRound(state.meta, bridgeState.heartbeat.batchId)
       ) {
         showNotice(
           'err',
-          '检测到选课批次已变更：请先点击「备份快照」导出原方案，再点「清空重置」后重新拉取。',
+          '轮次已切换，请先刷新第 1 阶段。同学期课程会合并到当前课表。',
         );
         return;
       }
       const result = await bridgeClient.fetchStage2(query);
+      if (allSections.length && result.batchId && !hasRound(state.meta, result.batchId)) {
+        throw new Error('轮次已切换，请先刷新第 1 阶段。');
+      }
 
       setState((prev) =>
         mergeRefreshedSections(prev, result.sections, {
           stage: 'stage2',
+          meta: result.batchId
+            ? { ...prev.meta, stage: 'stage2', batchId: result.batchId }
+            : undefined,
           requestedTabs: query.targetTabs,
           completeTabs: result.stats.completeTabs,
           warnings: result.stats.warnings,
@@ -490,7 +492,9 @@ export function App() {
                   SEU 选课辅助排课器
                 </h1>
                 <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
-                  {state.meta.batchName}
+                  {state.meta.roundIds && state.meta.roundIds.length > 1
+                    ? `${state.meta.semester} · ${state.meta.roundIds.length} 轮合排`
+                    : state.meta.batchName}
                 </span>
               </div>
               <div className="text-[11px] text-slate-500 flex items-center gap-2 flex-wrap">
@@ -895,14 +899,14 @@ export function App() {
                 <div className="space-y-1.5 max-w-md mx-auto">
                   <h3 className="text-base font-bold text-slate-900">开始你的两阶段选课排课</h3>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    当前为空白工作台。请先在另一个标签页登录东南大学选课系统并点开一次「系统推荐课程」（如需拉体育/通选也顺手各点开一次），然后直接在这里拉取属于你的真实课程。
+                    请在另一个标签页登录东南大学选课系统，点开「系统推荐课程」「微专业课程」或「重修课程」，再回到这里拉取。切换到同学期的其他轮次后，重复上述操作即可合排。
                   </p>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 max-w-2xl mx-auto text-left text-xs">
                   <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
-                    <div className="font-semibold text-slate-800">1. 拉取必选/限选</div>
+                    <div className="font-semibold text-slate-800">1. 拉取当前轮次课程</div>
                     <div className="text-[11px] text-slate-500 mt-1">
-                      只读获取你的专业推荐必修与限选，快速确定主课骨架。
+                      读取必修、限选或专项课程，保留已排入课表的课程。
                     </div>
                   </div>
                   <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
@@ -928,7 +932,7 @@ export function App() {
                     <DownloadCloud className="w-4 h-4" />
                     {isPullingStage1
                       ? '正在从选课页拉取…'
-                      : '第 1 阶段：从已登录选课页拉取必选/限选'}
+                      : '第 1 阶段：从已登录选课页拉取当前轮次课程'}
                   </button>
                   <button
                     type="button"

@@ -21,6 +21,8 @@ import {
   mergeRefreshedSections,
   reconcileChecklistOrder,
   savePersistedState,
+  sameTerm,
+  hasRound,
   toggleSectionInIds,
 } from '@web/store/planner-store';
 import { XuankeBridgeClient } from '@web/bridge/client';
@@ -443,5 +445,45 @@ describe('clean-slate planner workflow', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('same-term rounds', () => {
+  const empty = createEmptyPlannerState();
+  const main = { ...empty.meta, semester: '2090-2091学年秋季学期', batchId: 'test-main', stage: 'stage1' as const };
+  const minor = { ...main, semester: main.semester + ' 微专业', batchId: 'test-minor' };
+
+  it('requires a known matching school and term', () => {
+    expect(sameTerm(main, minor)).toBe(true);
+    expect(sameTerm(main, { ...minor, semester: '2090-2091学年春季学期' })).toBe(false);
+    expect(sameTerm(main, { ...minor, schoolId: 'other' })).toBe(false);
+    expect(sameTerm(empty.meta, empty.meta)).toBe(false);
+  });
+
+  it('keeps the original plan and reconciles enrollment only for the refreshed round', () => {
+    const a = sec('TEST-A', '示例甲', '01', 'compulsory', 1, '1-4周 星期一 1-2节', {
+      isPreEnrolled: true,
+    });
+    const b = sec('TEST-B', '示例乙', '01', 'limited', 1, '1-4周 星期二 1-2节', {
+      sourceTab: 'special', isPreEnrolled: true,
+    });
+    const refresh = (meta: typeof main) => ({
+      stage: 'stage1' as const, meta, requestedTabs: ['enrolled' as const],
+      completeTabs: ['enrolled' as const],
+    });
+    const first = mergeRefreshedSections(empty, [a], refresh(main));
+    const both = mergeRefreshedSections(first, [b], refresh(minor));
+    expect(both.plans[0].selectedIds).toEqual([a.id]);
+    expect(both.sectionsById[a.id].isPreEnrolled).toBe(true);
+    expect(hasRound(both.meta, main.batchId)).toBe(true);
+    expect(hasRound(both.meta, minor.batchId)).toBe(true);
+    expect(hasRound(both.meta, 'unseen')).toBe(false);
+    const snapshot = buildSnapshotFromState(both);
+    expect(validateCourseSnapshot(snapshot).ok).toBe(true);
+    const restored = buildInitialStateFromSnapshot(snapshot);
+    const updated = mergeRefreshedSections(restored, [], refresh(main));
+    expect(updated.sectionsById[a.id].isPreEnrolled).toBe(false);
+    expect(updated.sectionsById[b.id].isPreEnrolled).toBe(true);
+    expect(updated.meta.roundIds).toEqual([main.batchId, minor.batchId]);
   });
 });

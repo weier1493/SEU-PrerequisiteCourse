@@ -407,3 +407,39 @@ describe('SEU newxk adapter calibrated against real probe payloads', () => {
     }
   });
 });
+
+it('keeps a retake list separate from the previous micro-program and campus catalog', async () => {
+  const origin = 'https://newxk.urp.seu.edu.cn';
+  vi.stubGlobal('location', { origin, href: origin + '/xsxk?batchId=old' });
+  try {
+    const adapter = new SeuNewxkAdapter();
+    const record = adapter as unknown as {
+      recordObservedExchange(url: string, method: string, headers: Record<string,string>,
+        body: string, response: unknown): void;
+    };
+    vi.stubGlobal('document', {
+      querySelectorAll: (selector: string) =>
+        selector.includes('[role="menuitem"]') ? [{ textContent: '重修课程' }] : [],
+    });
+    const rows = [{ KCH: 'R01', KCM: '重修测试课', KXH: '01', KCXZ: '任选' }];
+    const data = {code: 200, data: {rows, total: 1}};
+    for (const [batchId, teachingClassType] of [['old','TEST_MINOR'], ['new','ALLKC'], ['new','TEST_RETAKE']]) {
+      record.recordObservedExchange('/xsxk/elective/clazz/list', 'POST', {batchId},
+        JSON.stringify({teachingClassType, pageNumber:1, pageSize:10}),
+        teachingClassType === 'TEST_RETAKE' ? data :
+          {code:200, data:{rows:[{KCH:teachingClassType,KCM:'其他栏目',KXH:'01'}],total:1}});
+    }
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => {
+      return new Response(JSON.stringify(data), {status:200});
+    });
+    vi.stubGlobal('window', {fetch, setTimeout, clearTimeout});
+    const snap = await adapter.fetchStage1();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetch.mock.calls[0][1].body)).teachingClassType).toBe('TEST_RETAKE');
+    expect(snap.meta.batchId).toBe('new');
+    expect(snap.sections.map(s => s.courseCode)).toEqual(['R01']);
+    expect(adapter.getStatus().capturedCount).toBe(2);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

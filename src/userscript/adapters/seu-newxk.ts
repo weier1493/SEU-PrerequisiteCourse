@@ -61,6 +61,7 @@ const CLASS_TYPE_TO_TAB: Record<string, CourseCategoryTab> = {
 };
 
 const ACTIVE_NAV_TEXT_TO_TAB: Array<[RegExp, CourseCategoryTab]> = [
+  [/微专业|重修|补修/, 'special'],
   [/系统推荐/, 'recommended'],
   [/方案内/, 'inPlan'],
   [/方案外/, 'outPlan'],
@@ -458,6 +459,13 @@ function normalizeSingleRow(
   };
 }
 
+function specialMenu(): string {
+  if (typeof document === 'undefined' || !document.querySelectorAll) return '';
+  const labels = Array.from(document.querySelectorAll('.el-menu-item, [role="menuitem"], nav li'))
+    .map(n => n.textContent?.trim() ?? '');
+  return labels.find(t => /微专业|重修|补修/.test(t)) ?? '';
+}
+
 function detectActiveTabFromDom(): CourseCategoryTab | undefined {
   if (typeof document === 'undefined') return undefined;
   try {
@@ -503,6 +511,14 @@ export function inferTabFromRequest(
   if (/tykc|sport/i.test(url)) return 'pe';
   if (/xgxk|general|public/i.test(url)) return 'general';
   if (/tjkc|recommend/i.test(url)) return 'recommended';
+
+  // The portal may use a custom class type for a special round. Keep its real
+  // request template instead of synthesizing a recommended-course request.
+  if (/\/clazz\/(list|query)\b/i.test(url) &&
+      (detectActiveTabFromDom() === 'special' ||
+       ((ct || /[?&](teachingClassType|kclx)=./i.test(url)) && specialMenu()))) {
+    return 'special';
+  }
 
   // Fallback 1: infer from row schema (e.g. SEU 通选课 flat row contains XGXKLB)
   const firstRow = rows?.[0];
@@ -572,7 +588,38 @@ export class SeuNewxkAdapter implements PortalAdapter {
     return loc.hostname === 'newxk.urp.seu.edu.cn';
   }
 
+  // Invalidate in-flight requests as soon as the new round starts, before responses arrive.
+  private generation = 0;
+
+  private observeBatch(url: string, headers: Record<string, string>, body: unknown): number {
+    let query: URLSearchParams;
+    try {
+      query = new URL(url, 'https://newxk.urp.seu.edu.cn').searchParams;
+    } catch {
+      return this.generation;
+    }
+    const sources = [parseBodySafe(body).obj ?? {}, Object.fromEntries(query), headers];
+    for (const src of sources) {
+      const key = Object.keys(src).find(
+        (k) => /^(electivebatchcode|batchid|batchcode)$/i.test(k) && strVal(src, k),
+      );
+      if (!key) continue;
+      const next = strVal(src, key);
+      if (this.batchId !== next) {
+        this.generation++;
+        this.templates.clear();
+        this.capturedById.clear();
+        this.probes.clear();
+        this.runtimeHeaders = {};
+        this.batchId = next;
+      }
+      break;
+    }
+    return this.generation;
+  }
+
   private detectBatchIdFromUrl(): string | undefined {
+    if (this.batchId) return this.batchId;
     try {
       const url = new URL(location.href);
       const b = url.searchParams.get('batchId') ?? url.searchParams.get('electiveBatchCode');
@@ -622,13 +669,16 @@ export class SeuNewxkAdapter implements PortalAdapter {
           // ignore header inspection failure
         }
 
+        const tracked = READONLY_LIST_HINT_RE.test(url) && !FORBIDDEN_MUTATION_RE.test(url);
+        const generation = tracked ? this.observeBatch(url, headers, init?.body) : -1;
         const resp = await origFetch(...args);
         try {
-          if (READONLY_LIST_HINT_RE.test(url) && !FORBIDDEN_MUTATION_RE.test(url)) {
+          if (tracked) {
             const cloned = resp.clone();
             cloned
               .json()
               .then((json) => {
+                if (generation !== this.generation) return;
                 this.recordObservedExchange(url, method, headers, init?.body, json);
               })
               .catch(() => {
@@ -689,8 +739,14 @@ export class SeuNewxkAdapter implements PortalAdapter {
         const meta = this.__xuankeMeta;
         if (meta && READONLY_LIST_HINT_RE.test(meta.url) && !FORBIDDEN_MUTATION_RE.test(meta.url)) {
           meta.body = body;
+          const generation = adapter.observeBatch(meta.url, meta.headers, body);
           this.addEventListener('load', () => {
             try {
+              if (generation !== adapter.generation || this.__xuankeMeta !== meta) return;
+              if (this.responseType === 'json' && this.status >= 200 && this.status < 300) {
+                adapter.recordObservedExchange(meta.url, meta.method, meta.headers, meta.body, this.response);
+                return;
+              }
               if (
                 this.status >= 200 &&
                 this.status < 300 &&
@@ -727,6 +783,7 @@ export class SeuNewxkAdapter implements PortalAdapter {
     rawBody: unknown,
     json: unknown,
   ): void {
+    this.observeBatch(rawUrl, headers, rawBody);
     for (const [k, v] of Object.entries(headers)) {
       if (/^(authorization|token|batchid|content-type|x-requested-with)$/i.test(k) && v) {
         const lower = k.toLowerCase();
@@ -742,10 +799,6 @@ export class SeuNewxkAdapter implements PortalAdapter {
 
     const parsedBody = parseBodySafe(rawBody);
     const bodyObj = parsedBody.obj;
-    if (bodyObj) {
-      const bId = strVal(bodyObj, 'electiveBatchCode', 'batchId', 'batchCode');
-      if (bId) this.batchId = bId;
-    }
 
     const rows = extractRowsFromPayload(json);
     const inferredTab = inferTabFromRequest(rawUrl, bodyObj, rows);
@@ -863,7 +916,7 @@ export class SeuNewxkAdapter implements PortalAdapter {
       schoolName: this.schoolName,
       semester: semMatch?.[1]?.trim() || '当前选课学期',
       batchId: this.detectBatchIdFromUrl(),
-      batchName: semMatch?.[1]?.trim() || '东南大学选课批次',
+      batchName: [semMatch?.[1]?.trim() || '东南大学选课批次', specialMenu()].filter(Boolean).join(' · '),
       campus: campusMatch ? `${campusMatch[1]}校区` : undefined,
       allowCrossCampus: /是否可跨校区[:：]\s*是/.test(titleText),
       allowConflict: /是否可冲突[:：]\s*是/.test(titleText),
@@ -884,6 +937,7 @@ export class SeuNewxkAdapter implements PortalAdapter {
         (a, b) => Number(Boolean(a.isFiltered)) - Number(Boolean(b.isFiltered)),
       );
       for (const sibling of siblings) {
+        if (sibling.tab === 'special' || sibling.tab === 'enrolled') continue;
         if (
           sibling.bodyTemplate &&
           ('teachingClassType' in sibling.bodyTemplate || 'kclx' in sibling.bodyTemplate)
@@ -1045,8 +1099,13 @@ export class SeuNewxkAdapter implements PortalAdapter {
       };
     }
 
+    const generation = this.generation;
+    const checkRound = () => {
+      if (generation !== this.generation) throw new Error('轮次已变更，请重新拉取。');
+    };
     const preferredPageSize = 50;
     const first = await this.executeTemplatePage(tpl, 1, preferredPageSize);
+    checkRound();
     if (first.sessionExpired) {
       return { sections: [], pagesFetched: 1, sessionExpired: true };
     }
@@ -1074,9 +1133,11 @@ export class SeuNewxkAdapter implements PortalAdapter {
     for (let i = 0; i < pendingPages.length; i += 2) {
       const batch = pendingPages.slice(i, i + 2);
       await sleep(180);
+      checkRound();
       const settled = await Promise.allSettled(
         batch.map((p) => this.executeTemplatePage(tpl, p, actualPageSize)),
       );
+      checkRound();
       let hadFailure = false;
       for (const item of settled) {
         if (item.status === 'rejected') {
@@ -1122,8 +1183,19 @@ export class SeuNewxkAdapter implements PortalAdapter {
     const completeTabs: CourseCategoryTab[] = [];
     const freshEnrolledIds = new Set<string>();
 
-    const tabs: CourseCategoryTab[] = ['enrolled', 'recommended'];
+    const generation = this.generation;
+    const tabs: CourseCategoryTab[] = ['enrolled'];
+    const menu = specialMenu();
+    if (this.templates.has('special')) {
+      tabs.push('special');
+      if (this.templates.has('recommended')) tabs.push('recommended');
+    } else if (menu && !this.templates.has('recommended')) {
+      throw new Error(`请先在选课页顶部点开「${menu}」，等课程列表加载后再拉取。`);
+    } else {
+      tabs.push('recommended');
+    }
     for (const tab of tabs) {
+      if (generation !== this.generation) break;
       try {
         const res = await this.pullTabPages(tab, 8);
         if (res.sessionExpired) {
@@ -1149,6 +1221,7 @@ export class SeuNewxkAdapter implements PortalAdapter {
       }
     }
 
+    if (generation !== this.generation) throw new Error('选课轮次已切换，请重新拉取当前轮次');
     // If `enrolled` was freshly and completely fetched, reconcile stale `isPreEnrolled` flags
     if (completeTabs.includes('enrolled')) {
       for (const [id, sec] of this.capturedById.entries()) {
@@ -1159,24 +1232,26 @@ export class SeuNewxkAdapter implements PortalAdapter {
     }
 
     for (const sec of this.capturedById.values()) {
-      if (collected.has(sec.id)) continue;
+      if (collected.has(sec.id) || completeTabs.includes(sec.sourceTab)) continue;
       const secSources = sec.sources ?? [sec.sourceTab];
       if (
-        secSources.includes('enrolled') ||
-        secSources.includes('recommended') ||
+        secSources.some((source) => tabs.includes(source)) ||
         sec.isPreEnrolled ||
-        sec.nature === 'compulsory' ||
-        sec.nature === 'limited'
+        (!tabs.includes('special') && (sec.nature === 'compulsory' || sec.nature === 'limited'))
       ) {
         collected.set(sec.id, sec);
       }
     }
 
     const allStage1Raw = Array.from(collected.values());
-    // Stage 1 focuses cleanly on pre-enrolled + compulsory + limited electives
+    // Keep special-round sections even when the portal labels them as electives.
     // (recommended electives stay cached in `this.capturedById` for Stage 2!)
     const skeletonOnly = allStage1Raw.filter(
-      (s) => s.isPreEnrolled || s.nature === 'compulsory' || s.nature === 'limited',
+      (s) =>
+        (s.sources ?? [s.sourceTab]).includes('special') ||
+        s.isPreEnrolled ||
+        s.nature === 'compulsory' ||
+        s.nature === 'limited',
     );
     const sections = skeletonOnly.length > 0 ? skeletonOnly : allStage1Raw;
 
@@ -1191,6 +1266,7 @@ export class SeuNewxkAdapter implements PortalAdapter {
   }
 
   async fetchStage2(query: Stage2FilterQuery): Promise<Stage2FetchResult> {
+    const generation = this.generation;
     const maxPages = Math.min(20, Math.max(1, query.maxPagesPerTab ?? 10));
     const mergedMap = new Map<string, TeachingSection>();
     const warnings: string[] = [];
@@ -1200,6 +1276,7 @@ export class SeuNewxkAdapter implements PortalAdapter {
     let pagesFetched = 0;
 
     for (const tab of query.targetTabs) {
+      if (generation !== this.generation) break;
       try {
         const pulled = await this.pullTabPages(tab, maxPages);
         if (pulled.sessionExpired) {
@@ -1240,8 +1317,10 @@ export class SeuNewxkAdapter implements PortalAdapter {
       }
     }
 
+    if (generation !== this.generation) throw new Error('轮次已变更，请先重新拉取第 1 阶段');
     const sections = Array.from(mergedMap.values());
     return {
+      batchId: this.batchId,
       sections,
       stats: {
         scannedRaw,

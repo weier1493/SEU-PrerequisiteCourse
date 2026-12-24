@@ -43,9 +43,13 @@ export function startPortalBridgeHost(
   onActivity?: (message: string) => void,
 ): { pushHeartbeat: () => void } {
   const startedAt = Date.now();
+  const ownerKey = 'xuanke_active_portal_v1';
+  const owner = crypto.randomUUID();
+  const isActive = () => safeGmGet(ownerKey, owner) === owner;
   const processedRequestIds = new Set<string>();
 
   const pushHeartbeat = (): void => {
+    if (!isActive()) return;
     const st = adapter.getStatus();
     const hb: BridgeHeartbeat = {
       protocol: BRIDGE_PROTOCOL,
@@ -67,10 +71,12 @@ export function startPortalBridgeHost(
     if (req.timestamp < startedAt - 5000 || Date.now() - req.timestamp > 60_000) return;
     if (processedRequestIds.has(req.requestId)) return;
     processedRequestIds.add(req.requestId);
+    if (!isActive()) return;
 
     const reply = (
       partial: Omit<BridgeResponse, 'protocol' | 'requestId' | 'action' | 'timestamp'>,
     ) => {
+      if (!isActive()) return;
       const res: BridgeResponse = {
         protocol: BRIDGE_PROTOCOL,
         requestId: req.requestId,
@@ -149,9 +155,18 @@ export function startPortalBridgeHost(
     }
   };
 
-  pushHeartbeat();
+  const activate = () => {
+    safeGmSet(ownerKey, owner);
+    pushHeartbeat();
+  };
+  window.addEventListener('focus', activate);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) activate();
+  });
+  if (!document.hidden || !safeGmGet(ownerKey, '')) activate();
   window.setInterval(pushHeartbeat, 4000);
   window.addEventListener('beforeunload', () => {
+    if (!isActive()) return;
     const st = adapter.getStatus();
     safeGmSet<BridgeHeartbeat>(GM_KEY_HEARTBEAT, {
       protocol: BRIDGE_PROTOCOL,

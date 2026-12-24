@@ -225,6 +225,11 @@ export function validateCourseSnapshot(
   if (!obj.meta || typeof obj.meta !== 'object') {
     return { ok: false, error: '缺少 meta 批次元数据字段' };
   }
+  const validIds = (ids: unknown) =>
+    ids === undefined || (Array.isArray(ids) && ids.every((id) => typeof id === 'string'));
+  if (!validIds((obj.meta as BatchMeta).roundIds)) {
+    return { ok: false, error: '选课轮次列表格式错误' };
+  }
   if (!Array.isArray(obj.sections)) {
     return { ok: false, error: '缺少 sections 课程教学班数组' };
   }
@@ -260,6 +265,7 @@ export function validateCourseSnapshot(
       !Number.isFinite(item.credits) ||
       !Array.isArray(item.teachers) ||
       !Array.isArray(item.remarks) ||
+      !validIds(item.enrolledRoundIds) ||
       (item.sources !== undefined && !Array.isArray(item.sources)) ||
       !Array.isArray(item.sessions) ||
       !item.sessions.every((m) => {
