@@ -605,14 +605,14 @@ export class SeuNewxkAdapter implements PortalAdapter {
       );
       if (!key) continue;
       const next = strVal(src, key);
-      if (this.batchId !== next) {
+      if (this.batchId && this.batchId !== next) {
         this.generation++;
         this.templates.clear();
         this.capturedById.clear();
         this.probes.clear();
         this.runtimeHeaders = {};
-        this.batchId = next;
       }
+      this.batchId = next;
       break;
     }
     return this.generation;
@@ -743,7 +743,13 @@ export class SeuNewxkAdapter implements PortalAdapter {
           this.addEventListener('load', () => {
             try {
               if (generation !== adapter.generation || this.__xuankeMeta !== meta) return;
-              if (this.responseType === 'json' && this.status >= 200 && this.status < 300) {
+              if (
+                this.responseType === 'json' &&
+                this.status >= 200 &&
+                this.status < 300 &&
+                this.response !== null &&
+                this.response !== undefined
+              ) {
                 adapter.recordObservedExchange(meta.url, meta.method, meta.headers, meta.body, this.response);
                 return;
               }

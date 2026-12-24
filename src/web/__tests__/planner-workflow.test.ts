@@ -367,7 +367,7 @@ describe('clean-slate planner workflow', () => {
                     req.action === 'PING'
                       ? {
                           protocol: 'seu-xuanke-v1',
-                          version: '1.0.8',
+                          version: '1.0.9',
                           schoolId: 'seu',
                           portalUrl: 'https://newxk.urp.seu.edu.cn/',
                           portalOnline: true,
@@ -424,7 +424,7 @@ describe('clean-slate planner workflow', () => {
               __xuankeChannel: 'seu-xuanke-v1',
               direction: 'tm->web',
               type: 'BRIDGE_READY',
-              userscriptVersion: '1.0.8',
+              userscriptVersion: '1.0.9',
             }),
           }) as unknown as Event,
         );

@@ -9,8 +9,17 @@ import type { PortalAdapter } from './adapters/types';
 const GM_KEY_HEARTBEAT = 'xuanke_bridge_heartbeat_v1';
 const GM_KEY_REQUEST = 'xuanke_bridge_request_v1';
 const GM_KEY_RESPONSE = 'xuanke_bridge_response_v1';
+const GM_KEY_ACTIVE_PORTAL = 'xuanke_active_portal_v1';
+const OWNER_STALE_MS = 180_000;
 
-export const SCRIPT_VERSION = '1.0.8';
+export const SCRIPT_VERSION = '1.0.9';
+
+function createTabOwnerId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 const EVENT_WEB_TO_TM = 'xuanke-bridge:web->tm';
 const EVENT_TM_TO_WEB = 'xuanke-bridge:tm->web';
@@ -43,13 +52,26 @@ export function startPortalBridgeHost(
   onActivity?: (message: string) => void,
 ): { pushHeartbeat: () => void } {
   const startedAt = Date.now();
-  const ownerKey = 'xuanke_active_portal_v1';
-  const owner = crypto.randomUUID();
-  const isActive = () => safeGmGet(ownerKey, owner) === owner;
+  const owner = createTabOwnerId();
+  const isActive = (): boolean => safeGmGet<string>(GM_KEY_ACTIVE_PORTAL, '') === owner;
+  const ensureActiveOrTakeover = (): boolean => {
+    const current = safeGmGet<string>(GM_KEY_ACTIVE_PORTAL, '');
+    if (current === owner) return true;
+    if (!current) {
+      safeGmSet(GM_KEY_ACTIVE_PORTAL, owner);
+      return true;
+    }
+    const hb = safeGmGet<BridgeHeartbeat | null>(GM_KEY_HEARTBEAT, null);
+    if (!hb || !hb.portalOnline || Date.now() - hb.updatedAt > OWNER_STALE_MS) {
+      safeGmSet(GM_KEY_ACTIVE_PORTAL, owner);
+      return true;
+    }
+    return false;
+  };
   const processedRequestIds = new Set<string>();
 
   const pushHeartbeat = (): void => {
-    if (!isActive()) return;
+    if (!ensureActiveOrTakeover()) return;
     const st = adapter.getStatus();
     const hb: BridgeHeartbeat = {
       protocol: BRIDGE_PROTOCOL,
@@ -70,8 +92,13 @@ export function startPortalBridgeHost(
     // Ignore stale requests written before this tab opened (or older than 60s)
     if (req.timestamp < startedAt - 5000 || Date.now() - req.timestamp > 60_000) return;
     if (processedRequestIds.has(req.requestId)) return;
+    if (!ensureActiveOrTakeover()) return;
+    const lastRes = safeGmGet<BridgeResponse | null>(GM_KEY_RESPONSE, null);
+    if (lastRes?.requestId === req.requestId) {
+      processedRequestIds.add(req.requestId);
+      return;
+    }
     processedRequestIds.add(req.requestId);
-    if (!isActive()) return;
 
     const reply = (
       partial: Omit<BridgeResponse, 'protocol' | 'requestId' | 'action' | 'timestamp'>,
@@ -156,17 +183,22 @@ export function startPortalBridgeHost(
   };
 
   const activate = () => {
-    safeGmSet(ownerKey, owner);
+    safeGmSet(GM_KEY_ACTIVE_PORTAL, owner);
     pushHeartbeat();
   };
   window.addEventListener('focus', activate);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) activate();
   });
-  if (!document.hidden || !safeGmGet(ownerKey, '')) activate();
+  if (!document.hidden || !safeGmGet<string>(GM_KEY_ACTIVE_PORTAL, '')) {
+    activate();
+  } else {
+    pushHeartbeat();
+  }
   window.setInterval(pushHeartbeat, 4000);
   window.addEventListener('beforeunload', () => {
     if (!isActive()) return;
+    safeGmSet(GM_KEY_ACTIVE_PORTAL, '');
     const st = adapter.getStatus();
     safeGmSet<BridgeHeartbeat>(GM_KEY_HEARTBEAT, {
       protocol: BRIDGE_PROTOCOL,

@@ -443,3 +443,124 @@ it('keeps a retake list separate from the previous micro-program and campus cata
     vi.unstubAllGlobals();
   }
 });
+
+it('preserves initial concurrent responses when batchId is first discovered, and clears stale ones on real round switch', async () => {
+  const origin = 'https://newxk.urp.seu.edu.cn';
+  vi.stubGlobal('location', { origin, href: origin + '/xsxk/elective/grablessons' });
+  vi.stubGlobal('document', { querySelectorAll: () => [] });
+
+  type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void };
+  const defer = <T,>(): Deferred<T> => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  const enrolledDef = defer<Response>();
+  const recDef = defer<Response>();
+  const lateRound1Def = defer<Response>();
+  const round2Def = defer<Response>();
+
+  const queue = [enrolledDef.promise, recDef.promise, lateRound1Def.promise, round2Def.promise];
+  const baseFetch = vi.fn(async () => {
+    const next = queue.shift();
+    if (!next) throw new Error('Unexpected fetch call');
+    return next;
+  });
+
+  const pageWin = { fetch: baseFetch, XMLHttpRequest: undefined } as unknown as Window &
+    typeof globalThis;
+  vi.stubGlobal('unsafeWindow', pageWin);
+  vi.stubGlobal('window', { fetch: baseFetch, setTimeout, clearTimeout });
+
+  try {
+    const adapter = new SeuNewxkAdapter();
+    adapter.installNetworkTap(() => {});
+
+    // 1) Initial load without ?batchId= in URL:
+    // Request 1 (enrolled) has no batchId; Request 2 (recommended) discovers batch-1 while Request 1 is in flight.
+    const pEnrolled = pageWin.fetch('/xsxk/elective/select', { method: 'POST', body: '{}' });
+    const pRec = pageWin.fetch('/xsxk/elective/clazz/list', {
+      method: 'POST',
+      headers: { batchId: 'batch-1' },
+      body: JSON.stringify({ teachingClassType: 'TJKC', pageNumber: 1, pageSize: 10 }),
+    });
+
+    enrolledDef.resolve(
+      new Response(
+        JSON.stringify({
+          code: 200,
+          data: [{ KCH: 'INIT_ENR', KCM: '初始已选课', KXH: '01', KCXZ: '必修' }],
+        }),
+        { status: 200 },
+      ),
+    );
+    recDef.resolve(
+      new Response(
+        JSON.stringify({
+          code: 200,
+          data: {
+            rows: [{ KCH: 'INIT_REC', KCM: '初始推荐课', KXH: '01', KCXZ: '必修' }],
+            total: 1,
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await Promise.all([pEnrolled, pRec]);
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(adapter.getStatus().batchId).toBe('batch-1');
+    expect(adapter.getStatus().capturedCount).toBe(2);
+    expect(adapter.getStatus().learnedTabs.sort()).toEqual(['enrolled', 'recommended']);
+
+    // 2) Real round switch batch-1 -> batch-2 must clear batch-1 cache and drop late batch-1 responses.
+    const pLateR1 = pageWin.fetch('/xsxk/elective/clazz/list', {
+      method: 'POST',
+      headers: { batchId: 'batch-1' },
+      body: JSON.stringify({ teachingClassType: 'TYKC', pageNumber: 1, pageSize: 10 }),
+    });
+    const pR2 = pageWin.fetch('/xsxk/elective/clazz/list', {
+      method: 'POST',
+      headers: { batchId: 'batch-2' },
+      body: JSON.stringify({ teachingClassType: 'TJKC', pageNumber: 1, pageSize: 10 }),
+    });
+
+    lateRound1Def.resolve(
+      new Response(
+        JSON.stringify({
+          code: 200,
+          data: {
+            rows: [{ KCH: 'STALE_R1', KCM: '迟到旧轮体育', KXH: '01', KCXZ: '体育' }],
+            total: 1,
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    round2Def.resolve(
+      new Response(
+        JSON.stringify({
+          code: 200,
+          data: {
+            rows: [{ KCH: 'NEW_R2', KCM: '新轮次课程', KXH: '01', KCXZ: '必修' }],
+            total: 1,
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await Promise.all([pLateR1, pR2]);
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(adapter.getStatus().batchId).toBe('batch-2');
+    expect(adapter.getStatus().capturedCount).toBe(1);
+    expect(adapter.exportCapturedSnapshot().sections.map((s) => s.courseCode)).toEqual(['NEW_R2']);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
