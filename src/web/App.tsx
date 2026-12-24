@@ -18,6 +18,7 @@ import {
   loadPersistedState,
   mergeRefreshedSections,
   pickDefaultCompulsoryIds,
+  reconcileChecklistOrder,
   savePersistedState,
   toggleSectionInIds,
   type PlannerPersistedState,
@@ -169,9 +170,25 @@ export function App() {
   const updateActivePlanIds = (updater: (prevIds: string[]) => string[]) => {
     setState((prev) => ({
       ...prev,
+      plans: prev.plans.map((p) => {
+        if (p.id !== activePlan.id) return p;
+        const nextIds = updater(p.selectedIds);
+        return {
+          ...p,
+          selectedIds: nextIds,
+          checklistOrder: reconcileChecklistOrder(p.checklistOrder, p.selectedIds, nextIds),
+          updatedAt: new Date().toISOString(),
+        };
+      }),
+    }));
+  };
+
+  const handleChangeChecklistOrder = (nextOrder: string[] | undefined) => {
+    setState((prev) => ({
+      ...prev,
       plans: prev.plans.map((p) =>
         p.id === activePlan.id
-          ? { ...p, selectedIds: updater(p.selectedIds), updatedAt: new Date().toISOString() }
+          ? { ...p, checklistOrder: nextOrder, updatedAt: new Date().toISOString() }
           : p,
       ),
     }));
@@ -337,6 +354,10 @@ export function App() {
       selectedIds: duplicateCurrent
         ? [...activePlan.selectedIds]
         : pickDefaultCompulsoryIds(allSections, allExclusiveGroups),
+      checklistOrder:
+        duplicateCurrent && activePlan.checklistOrder
+          ? [...activePlan.checklistOrder]
+          : undefined,
       updatedAt: new Date().toISOString(),
     };
     setState((prev) => ({
@@ -1068,6 +1089,8 @@ export function App() {
         planName={activePlan.name}
         meta={state.meta}
         sections={selectedSections}
+        checklistOrder={activePlan.checklistOrder}
+        onChangeOrder={handleChangeChecklistOrder}
         onClose={() => setChecklistOpen(false)}
       />
 

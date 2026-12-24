@@ -27,14 +27,80 @@ export function sortSectionsForChecklist(sections: TeachingSection[]): TeachingS
 }
 
 /**
+ * Resolves checklist order by applying an optional custom section-ID sequence first,
+ * then appending any unranked sections in the default checklist order.
+ */
+export function orderSectionsForChecklist(
+  sections: TeachingSection[],
+  customOrderIds?: readonly string[],
+): TeachingSection[] {
+  if (!customOrderIds || customOrderIds.length === 0) {
+    return sortSectionsForChecklist(sections);
+  }
+
+  const rank = new Map<string, number>();
+  for (const id of customOrderIds) {
+    if (!rank.has(id)) {
+      rank.set(id, rank.size);
+    }
+  }
+
+  const ranked: TeachingSection[] = [];
+  const unranked: TeachingSection[] = [];
+  for (const sec of sections) {
+    if (rank.has(sec.id)) {
+      ranked.push(sec);
+    } else {
+      unranked.push(sec);
+    }
+  }
+
+  ranked.sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0));
+  return [...ranked, ...sortSectionsForChecklist(unranked)];
+}
+
+/**
+ * Moves the item at `fromIndex` into insertion slot `insertSlotIndex` (0..ids.length).
+ * Returns a new array, or the same order if the move is a no-op / out of range.
+ */
+export function reorderChecklistIds(
+  ids: readonly string[],
+  fromIndex: number,
+  insertSlotIndex: number,
+): string[] {
+  if (
+    fromIndex < 0 ||
+    fromIndex >= ids.length ||
+    insertSlotIndex < 0 ||
+    insertSlotIndex > ids.length ||
+    insertSlotIndex === fromIndex ||
+    insertSlotIndex === fromIndex + 1
+  ) {
+    return [...ids];
+  }
+
+  const next = [...ids];
+  const [moved] = next.splice(fromIndex, 1);
+  const targetIndex = insertSlotIndex > fromIndex ? insertSlotIndex - 1 : insertSlotIndex;
+  next.splice(targetIndex, 0, moved);
+  return next;
+}
+
+export interface ChecklistExportOptions {
+  /** When true, keep the caller-provided `sections` array order instead of re-sorting by nature */
+  preserveOrder?: boolean;
+}
+
+/**
  * Generates an Excel-friendly UTF-8 BOM CSV cheat sheet for rapid enrollment.
  */
 export function generateSelectionCsv(
   sections: TeachingSection[],
   planName: string,
   meta?: BatchMeta,
+  options?: ChecklistExportOptions,
 ): string {
-  const ordered = sortSectionsForChecklist(sections);
+  const ordered = options?.preserveOrder ? [...sections] : sortSectionsForChecklist(sections);
   const header = [
     '方案名称',
     '课程性质',
@@ -111,8 +177,9 @@ export function generateCheatSheetText(
   sections: TeachingSection[],
   planName: string,
   meta?: BatchMeta,
+  options?: ChecklistExportOptions,
 ): string {
-  const ordered = sortSectionsForChecklist(sections);
+  const ordered = options?.preserveOrder ? [...sections] : sortSectionsForChecklist(sections);
   const totalCredits =
     Math.round(ordered.reduce((acc, s) => acc + s.credits, 0) * 100) / 100;
 
@@ -252,10 +319,32 @@ export function validateCourseSnapshot(
           error: `第 ${i + 1} 套备份方案格式无效或引用了不存在的教学班 ID`,
         };
       }
+      const uniqueSelectedIds = [...new Set(p.selectedIds as string[])];
+      let validatedChecklistOrder: string[] | undefined;
+      if (p.checklistOrder !== undefined) {
+        if (
+          !Array.isArray(p.checklistOrder) ||
+          !p.checklistOrder.every((id) => typeof id === 'string' && seenIds.has(id))
+        ) {
+          return {
+            ok: false,
+            error: `第 ${i + 1} 套备份方案的清单排序格式无效或引用了不存在的教学班 ID`,
+          };
+        }
+        const selectedSet = new Set(uniqueSelectedIds);
+        const filteredOrder = [...new Set(p.checklistOrder as string[])].filter((id) =>
+          selectedSet.has(id),
+        );
+        if (filteredOrder.length > 0) {
+          validatedChecklistOrder = filteredOrder;
+        }
+      }
+
       parsedPlans.push({
         id: p.id,
         name: p.name,
-        selectedIds: [...new Set(p.selectedIds as string[])],
+        selectedIds: uniqueSelectedIds,
+        checklistOrder: validatedChecklistOrder,
         updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
       });
     }

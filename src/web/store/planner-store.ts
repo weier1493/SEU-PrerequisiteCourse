@@ -125,14 +125,22 @@ export function buildInitialStateFromSnapshot(snapshot: CourseSnapshot): Planner
   const allGroups = [...autoGroups, ...customExclusiveGroups];
 
   if (snapshot.plans && snapshot.plans.length > 0) {
-    const validPlans: SavedPlan[] = snapshot.plans.map((p) => ({
-      id: p.id,
-      name: p.name,
-      selectedIds: p.selectedIds.filter((id) =>
+    const validPlans: SavedPlan[] = snapshot.plans.map((p) => {
+      const selectedIds = p.selectedIds.filter((id) =>
         Object.prototype.hasOwnProperty.call(sectionsById, id),
-      ),
-      updatedAt: p.updatedAt || new Date().toISOString(),
-    }));
+      );
+      const selectedSet = new Set(selectedIds);
+      const checklistOrder = p.checklistOrder
+        ? [...new Set(p.checklistOrder)].filter((id) => selectedSet.has(id))
+        : undefined;
+      return {
+        id: p.id,
+        name: p.name,
+        selectedIds,
+        checklistOrder: checklistOrder && checklistOrder.length > 0 ? checklistOrder : undefined,
+        updatedAt: p.updatedAt || new Date().toISOString(),
+      };
+    });
     const activePlanId = validPlans.some((p) => p.id === snapshot.activePlanId)
       ? (snapshot.activePlanId as string)
       : validPlans[0].id;
@@ -339,7 +347,14 @@ export function loadPersistedState(): PlannerPersistedState {
             (id) =>
               typeof id === 'string' &&
               Object.prototype.hasOwnProperty.call(parsed.sectionsById, id),
-          ),
+          ) &&
+          (p.checklistOrder === undefined ||
+            (Array.isArray(p.checklistOrder) &&
+              p.checklistOrder.every(
+                (id) =>
+                  typeof id === 'string' &&
+                  Object.prototype.hasOwnProperty.call(parsed.sectionsById, id),
+              ))),
       ) &&
       validateCourseSnapshot({
         schemaVersion: parsed.version,
@@ -409,6 +424,44 @@ export function toggleSectionInIds(
   });
 
   return [...filtered, targetId];
+}
+
+/**
+ * Keeps a plan's custom checklistOrder synchronized when sections are added, removed, or swapped.
+ * When a 1-for-1 swap happens (e.g. switching parallel class or exclusive track), the new section
+ * inherits the previous section's exact slot.
+ */
+export function reconcileChecklistOrder(
+  prevOrder: readonly string[] | undefined,
+  prevSelectedIds: readonly string[],
+  nextSelectedIds: readonly string[],
+): string[] | undefined {
+  if (!prevOrder || prevOrder.length === 0) return undefined;
+
+  const prevSet = new Set(prevSelectedIds);
+  const nextSet = new Set(nextSelectedIds);
+  const removedIds = prevSelectedIds.filter((id) => !nextSet.has(id));
+  const addedIds = nextSelectedIds.filter((id) => !prevSet.has(id));
+
+  let mapped: string[];
+  if (removedIds.length === 1 && addedIds.length === 1) {
+    const [removedId] = removedIds;
+    const [addedId] = addedIds;
+    mapped = prevOrder.map((id) => (id === removedId ? addedId : id));
+  } else {
+    mapped = [...prevOrder];
+  }
+
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const id of mapped) {
+    if (nextSet.has(id) && !seen.has(id)) {
+      seen.add(id);
+      deduped.push(id);
+    }
+  }
+
+  return deduped.length > 0 ? deduped : undefined;
 }
 
 export function buildSnapshotFromState(state: PlannerPersistedState): CourseSnapshot {

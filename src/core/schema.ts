@@ -139,6 +139,8 @@ export interface SavedPlanSnapshot {
   id: string;
   name: string;
   selectedIds: string[];
+  /** Optional custom display/export order for the selection checklist (section IDs) */
+  checklistOrder?: string[];
   updatedAt: string;
 }
 

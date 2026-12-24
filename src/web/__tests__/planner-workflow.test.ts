@@ -19,6 +19,7 @@ import {
   isCacheDamagedProtected,
   loadPersistedState,
   mergeRefreshedSections,
+  reconcileChecklistOrder,
   savePersistedState,
   toggleSectionInIds,
 } from '@web/store/planner-store';
@@ -238,7 +239,13 @@ describe('clean-slate planner workflow', () => {
       customExclusiveGroups: [{ id: 'g1', name: '自选互斥', courseCodes: [algo.courseCode, pe.courseCode] }],
       plans: [
         { id: 'plan-a', name: '方案 A', selectedIds: [algo.id], updatedAt: '2026-12-23T00:00:00Z' },
-        { id: 'plan-b', name: '方案 B', selectedIds: [algo.id, pe.id], updatedAt: '2026-12-23T01:00:00Z' },
+        {
+          id: 'plan-b',
+          name: '方案 B',
+          selectedIds: [algo.id, pe.id],
+          checklistOrder: [pe.id, algo.id],
+          updatedAt: '2026-12-23T01:00:00Z',
+        },
       ],
       activePlanId: 'plan-b',
     };
@@ -252,7 +259,32 @@ describe('clean-slate planner workflow', () => {
     expect(restored.plans).toHaveLength(2);
     expect(restored.activePlanId).toBe('plan-b');
     expect(restored.plans[1].selectedIds).toEqual([algo.id, pe.id]);
+    expect(restored.plans[1].checklistOrder).toEqual([pe.id, algo.id]);
     expect(restored.customExclusiveGroups).toHaveLength(1);
+  });
+
+  it('reconciles custom checklistOrder on parallel-class swaps, removals, and additions', () => {
+    const initialIds = ['A#01', 'B#01', 'C#01'];
+    const customOrder = ['C#01', 'A#01', 'B#01'];
+
+    // 1-for-1 parallel class swap keeps exact checklist position
+    expect(
+      reconcileChecklistOrder(customOrder, initialIds, ['B#01', 'C#01', 'A#02']),
+    ).toEqual(['C#01', 'A#02', 'B#01']);
+
+    // Removing a section drops it cleanly without disturbing remaining order
+    expect(
+      reconcileChecklistOrder(customOrder, initialIds, ['A#01', 'C#01']),
+    ).toEqual(['C#01', 'A#01']);
+
+    // Adding a new section keeps existing custom order intact (new item appends via orderSectionsForChecklist)
+    expect(
+      reconcileChecklistOrder(customOrder, initialIds, ['A#01', 'B#01', 'C#01', 'D#01']),
+    ).toEqual(['C#01', 'A#01', 'B#01']);
+
+    // Clearing all sections resets checklistOrder back to undefined
+    expect(reconcileChecklistOrder(customOrder, initialIds, [])).toBeUndefined();
+    expect(reconcileChecklistOrder(undefined, initialIds, ['A#02'])).toBeUndefined();
   });
 
   it('protects damaged localStorage cache from overwrite and surfaces quota errors', () => {

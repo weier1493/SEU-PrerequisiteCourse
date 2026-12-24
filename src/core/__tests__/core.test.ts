@@ -12,8 +12,10 @@ import {
   generateCheatSheetText,
   generateSelectionCsv,
   mergeTeachingSection,
+  orderSectionsForChecklist,
   parseTimePlaceString,
   parseWeekExpression,
+  reorderChecklistIds,
   validateCourseSnapshot,
   type TeachingSection,
 } from '../index';
@@ -485,5 +487,113 @@ describe('conflict engine & Stage-2 filtering', () => {
       expect(validWithPlans.snapshot.plans).toHaveLength(2);
       expect(validWithPlans.snapshot.activePlanId).toBe('plan-b');
     }
+  });
+
+  it('supports custom checklist ordering, drag reorder math, preserveOrder exports, and snapshot validation', () => {
+    const gen = makeSection({
+      courseCode: 'G001',
+      courseName: '通选课A',
+      nature: 'general',
+      sourceTab: 'general',
+      credits: 2,
+      rawTimePlace: '1-16周 星期三 11-12节 教一-101',
+    });
+    const pe = makeSection({
+      courseCode: 'P001',
+      courseName: '体育IV',
+      nature: 'pe',
+      sourceTab: 'pe',
+      sportName: '羽毛球课',
+      credits: 0.5,
+      rawTimePlace: '1-16周 星期四 6-7节 体育馆',
+    });
+
+    // Default order: compulsory (algo, mao) -> pe -> general
+    expect(orderSectionsForChecklist([gen, pe, mao, algo]).map((s) => s.id)).toEqual([
+      algo.id,
+      mao.id,
+      pe.id,
+      gen.id,
+    ]);
+
+    // Custom order puts general & pe first, ignores unknown IDs, appends unranked in default order
+    const customOrdered = orderSectionsForChecklist([gen, pe, mao, algo], [
+      gen.id,
+      'UNKNOWN#99',
+      pe.id,
+      gen.id,
+    ]);
+    expect(customOrdered.map((s) => s.id)).toEqual([gen.id, pe.id, algo.id, mao.id]);
+
+    // Drag reorder slot math (both down, up, and no-op)
+    const ids = ['A', 'B', 'C', 'D'];
+    expect(reorderChecklistIds(ids, 0, 2)).toEqual(['B', 'A', 'C', 'D']);
+    expect(reorderChecklistIds(ids, 0, 4)).toEqual(['B', 'C', 'D', 'A']);
+    expect(reorderChecklistIds(ids, 3, 0)).toEqual(['D', 'A', 'B', 'C']);
+    expect(reorderChecklistIds(ids, 2, 1)).toEqual(['A', 'C', 'B', 'D']);
+    expect(reorderChecklistIds(ids, 1, 1)).toEqual(ids);
+    expect(reorderChecklistIds(ids, 1, 2)).toEqual(ids);
+
+    // CSV & cheat sheet respect preserveOrder while keeping default sort backwards-compatible
+    const customCsv = generateSelectionCsv(customOrdered, '方案A', undefined, {
+      preserveOrder: true,
+    });
+    expect(customCsv.indexOf('G001')).toBeLessThan(customCsv.indexOf('B09T0011'));
+    const defaultCsv = generateSelectionCsv(customOrdered, '方案A');
+    expect(defaultCsv.indexOf('B09T0011')).toBeLessThan(defaultCsv.indexOf('G001'));
+
+    const customText = generateCheatSheetText(customOrdered, '方案A', undefined, {
+      preserveOrder: true,
+    });
+    expect(customText).toContain('1. [通选] G001');
+    expect(customText).toContain('2. [体育] P001');
+
+    // Snapshot validation for checklistOrder
+    const baseMeta = {
+      schoolId: 'seu',
+      schoolName: '东南大学',
+      semester: '2026-2027春',
+      batchName: '预选课',
+      allowCrossCampus: false,
+      allowConflict: false,
+      capturedAt: new Date().toISOString(),
+      stage: 'stage2' as const,
+    };
+    const validSnap = validateCourseSnapshot({
+      schemaVersion: '1.0.0',
+      meta: baseMeta,
+      sections: [algo, pe, gen],
+      plans: [
+        {
+          id: 'plan-a',
+          name: '方案 A',
+          selectedIds: [algo.id, gen.id],
+          checklistOrder: [gen.id, pe.id, algo.id, gen.id],
+          updatedAt: '2026-12-24T00:00:00Z',
+        },
+      ],
+    });
+    expect(validSnap.ok).toBe(true);
+    if (validSnap.ok) {
+      // Filtered to selectedIds and deduplicated
+      expect(validSnap.snapshot.plans?.[0].checklistOrder).toEqual([gen.id, algo.id]);
+    }
+
+    expect(
+      validateCourseSnapshot({
+        schemaVersion: '1.0.0',
+        meta: baseMeta,
+        sections: [algo, gen],
+        plans: [
+          {
+            id: 'plan-a',
+            name: '方案 A',
+            selectedIds: [algo.id, gen.id],
+            checklistOrder: ['MISSING#01'],
+            updatedAt: '2026-12-24T00:00:00Z',
+          },
+        ],
+      }).ok,
+    ).toBe(false);
   });
 });
