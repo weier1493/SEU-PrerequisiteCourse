@@ -48,6 +48,7 @@ interface Stage2PanelProps {
 
 const TARGET_TAB_OPTIONS: Array<{ tab: CourseCategoryTab; label: string; hint: string }> = [
   { tab: 'pe', label: '体育项目', hint: 'TYKC' },
+  { tab: 'special', label: '微专业 / 重修', hint: '已打开的专项栏目' },
   { tab: 'recommended', label: '系统推荐任选', hint: 'TJKC' },
   { tab: 'general', label: '通选课', hint: 'XGXK' },
   { tab: 'inPlan', label: '方案内', hint: 'FANKC' },

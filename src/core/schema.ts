@@ -28,6 +28,7 @@ export const COURSE_NATURE_ORDER: Record<CourseNature, number> = {
 };
 
 export type CourseCategoryTab =
+  | 'special'
   | 'recommended'
   | 'pe'
   | 'general'
@@ -38,6 +39,7 @@ export type CourseCategoryTab =
 
 export const CATEGORY_TAB_LABELS: Record<CourseCategoryTab, string> = {
   enrolled: '已选课程',
+  special: '微专业 / 重修等专项课程',
   recommended: '系统推荐课程',
   pe: '体育项目',
   general: '通选课',
@@ -89,6 +91,7 @@ export interface TeachingSection {
   sectionNo: string;
   nature: CourseNature;
   sourceTab: CourseCategoryTab;
+  enrolledRoundIds?: string[];
   credits: number;
   department: string;
   campus?: string;
@@ -118,6 +121,7 @@ export interface BatchMeta {
   semester: string;
   batchId?: string;
   batchName: string;
+  roundIds?: string[];
   campus?: string;
   program?: string;
   allowCrossCampus: boolean;
@@ -187,6 +191,7 @@ export interface Stage2FetchStats {
 }
 
 export interface Stage2FetchResult {
+  batchId?: string;
   sections: TeachingSection[];
   stats: Stage2FetchStats;
 }

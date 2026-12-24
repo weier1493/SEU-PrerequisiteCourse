@@ -196,28 +196,36 @@ export function mergeRefreshedSections(
   const nextSectionsById: Record<string, TeachingSection> = { ...prevState.sectionsById };
   const completeTabs = options.completeTabs ?? [];
 
-  // If `enrolled` tab completed cleanly, reconcile `isPreEnrolled` against fresh enrolled records
+  // An enrolled-list refresh is authoritative only for the round that returned it.
+  const incomingRound = options.meta?.batchId ?? prevState.meta.batchId;
+  const rounds = [...(prevState.meta.roundIds ?? []), prevState.meta.batchId, incomingRound];
+  const roundIds = [...new Set(rounds.filter((id): id is string => !!id))];
+  const origin = (sec: TeachingSection) => sec.enrolledRoundIds ??
+    (sec.isPreEnrolled ? [prevState.meta.batchId ?? 'legacy'] : []);
   if (completeTabs.includes('enrolled')) {
-    const freshEnrolledIds = new Set(
-      incomingSections
-        .filter((s) => s.isPreEnrolled || (s.sources ?? [s.sourceTab]).includes('enrolled'))
-        .map((s) => s.id),
-    );
     for (const [id, old] of Object.entries(nextSectionsById)) {
-      if (old.isPreEnrolled && !freshEnrolledIds.has(id)) {
-        nextSectionsById[id] = { ...old, isPreEnrolled: false };
-      }
+      if (!old.isPreEnrolled) continue;
+      const kept = origin(old).filter(r => r !== (incomingRound ?? 'legacy'));
+      nextSectionsById[id] = { ...old, enrolledRoundIds: kept, isPreEnrolled: kept.length > 0 };
     }
   }
-
   for (const row of incomingSections) {
-    nextSectionsById[row.id] = mergeTeachingSection(nextSectionsById[row.id], row);
+    const old = nextSectionsById[row.id];
+    const owners = new Set(old ? origin(old) : []);
+    if (row.isPreEnrolled || (row.sources ?? [row.sourceTab]).includes('enrolled')) {
+      owners.add(incomingRound ?? 'legacy');
+    }
+    nextSectionsById[row.id] = {
+      ...mergeTeachingSection(old, row), enrolledRoundIds: Array.from(owners),
+      isPreEnrolled: owners.size > 0,
+    };
   }
 
   const nextMeta: BatchMeta = options.meta
     ? {
         ...prevState.meta,
         ...options.meta,
+        roundIds,
         program: options.meta.program ?? prevState.meta.program,
         campus: options.meta.campus ?? prevState.meta.campus,
       }
@@ -313,6 +321,18 @@ export function mergeRefreshedSections(
       options.lastStage2Stats !== undefined ? options.lastStage2Stats : prevState.lastStage2Stats,
     refreshNotes: notes,
   };
+}
+
+// Portal labels can include campus, week range and round-specific suffixes.
+export function sameTerm(a: BatchMeta, b: BatchMeta): boolean {
+  const term = (label: string) =>
+    typeof label === 'string' && label.match(/\d{4}-\d{4}学年[春夏秋冬]季学期/)?.[0];
+  const previous = term(a.semester);
+  return a.schoolId === b.schoolId && !!previous && previous === term(b.semester);
+}
+
+export function hasRound(meta: BatchMeta, id: string): boolean {
+  return meta.batchId === id || !!meta.roundIds?.includes(id);
 }
 
 export function loadPersistedState(): PlannerPersistedState {

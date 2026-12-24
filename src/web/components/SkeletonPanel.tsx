@@ -60,7 +60,8 @@ export function SkeletonPanel({
   const skeletonBundles = useMemo(() => {
     const map = new Map<string, CourseBundle>();
     for (const sec of allSections) {
-      if (sec.nature !== 'compulsory' && sec.nature !== 'limited' && !sec.isPreEnrolled) {
+      const special = (sec.sources ?? [sec.sourceTab]).includes('special');
+      if (sec.nature !== 'compulsory' && sec.nature !== 'limited' && !sec.isPreEnrolled && !special) {
         continue;
       }
       let bundle = map.get(sec.courseCode);
@@ -256,8 +257,8 @@ export function SkeletonPanel({
               ? '无损刷新第 1 阶段（保留现有方案）'
               : '连接选课页并刷新第 1 阶段'
             : portalOnline
-              ? '从已登录选课页拉取第 1 阶段（必选/限选）'
-              : '连接选课页并拉取第 1 阶段（必选/限选）'}
+              ? '从已登录选课页拉取第 1 阶段（含微专业、重修）'
+              : '连接选课页并拉取第 1 阶段（含微专业、重修）'}
         </button>
       </div>
 
@@ -402,7 +403,7 @@ export function SkeletonPanel({
         <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-5 text-center text-xs text-slate-500 space-y-1.5">
           <div className="font-semibold text-slate-700">当前尚无课程数据</div>
           <div>
-            请先登录东南大学选课页并点开一次「系统推荐课程」，再点击上方蓝色按钮拉取你本学期的必选与限选课。
+            请先登录东南大学选课页并点开一次当前轮次的课程列表，再点击上方蓝色按钮拉取当前轮次的课程。
           </div>
         </div>
       )}
@@ -431,7 +432,7 @@ export function SkeletonPanel({
       {preEnrolledOtherBundles.length > 0 && (
         <div className="space-y-2">
           <div className="text-xs font-semibold text-slate-800">
-            已选其他课程（{preEnrolledOtherBundles.length} 门）
+            专项及其他已选课程（{preEnrolledOtherBundles.length} 门）
           </div>
           <div className="space-y-2">{preEnrolledOtherBundles.map(renderBundleCard)}</div>
         </div>
